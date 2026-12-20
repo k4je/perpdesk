@@ -286,6 +286,37 @@ class PerpDeskTests(unittest.TestCase):
         self.assertAlmostEqual(sp["combined_risk_usd"], 30.0, delta=0.5)
         self.assertGreater(sp["combined_size"], sizing["recommended_size"])
 
+    def test_preferred_max_leverage_cap_and_chart_candles(self) -> None:
+        # BTC allows 40x on HL, but preferred_max_leverage=10x must cap a super-tight stop at 10x!
+        tight = calculate_position_sizing(
+            account_value_usd=1000.0,
+            side="long",
+            entry_px=50000.0,
+            stop_px=49950.0,  # 0.1% stop -> raw 2% risk would want 20x leverage
+            tp1_px=50100.0,
+            tp2_px=50200.0,
+            add_px=None,
+            risk_pct=2.0,
+            max_leverage=40.0,
+            sz_decimals=4,
+            funding_hourly=0.00001,
+            atr_1h=200.0,
+            rules=DEFAULT_RULES,
+        )
+        self.assertEqual(tight["effective_max_leverage"], 10.0)
+        self.assertTrue(tight["capped_by_max_leverage"])
+        self.assertLessEqual(tight["effective_leverage"], 10.0)
+
+        # Chart brief: MCP stays lean (no candles), UI gets chart_series
+        lean = self.service.get_chart_and_liquidity("BTC", side="long", include_candles=False)
+        self.assertNotIn("chart_series", lean)
+        self.assertEqual(lean["market"]["effective_max_leverage"], 10.0)
+        self.assertEqual(lean["market"]["max_leverage"], 40.0)
+
+        with_candles = self.service.get_chart_and_liquidity("BTC", side="long", include_candles=True)
+        self.assertIn("chart_series", with_candles)
+        self.assertGreater(len(with_candles["chart_series"]["4h"]), 20)
+
     def test_fill_rollup_and_scoreboard(self) -> None:
         # Set journal_start_ts_ms to 0 for test fills
         self.db.update_rules({"journal_start_ts_ms": 1})

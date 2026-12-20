@@ -343,13 +343,17 @@ def calculate_position_sizing(
         )
 
     # Single entry sizing
+    pref_max_lev = float(rules.get("preferred_max_leverage", 10.0))
+    effective_max_lev = min(max(max_leverage, 1.0), max(pref_max_lev, 1.0)) if pref_max_lev > 0 else max(max_leverage, 1.0)
     raw_size = risk_usd / stop_dist if stop_dist > 0 else 0.0
-    max_notional_by_hl = account_value_usd * max(max_leverage, 1.0)
-    capped_by_hl = False
-    if raw_size * entry_px > max_notional_by_hl * 0.95:
-        raw_size = (max_notional_by_hl * 0.95) / entry_px
-        capped_by_hl = True
-        warnings.append(f"Size capped near Hyperliquid maxLeverage ({max_leverage}x).")
+    max_notional_allowed = account_value_usd * effective_max_lev
+    capped_by_lev = False
+    if raw_size * entry_px > max_notional_allowed * 0.98:
+        raw_size = (max_notional_allowed * 0.98) / entry_px
+        capped_by_lev = True
+        warnings.append(
+            f"Size capped at {effective_max_lev:g}x effective max leverage (HL allows {max_leverage:g}x; rule cap {pref_max_lev:g}x)."
+        )
 
     size = round_sz(raw_size, sz_decimals)
     notional = round(size * entry_px, 2)
@@ -369,8 +373,8 @@ def calculate_position_sizing(
             avg_px = w1 * entry_px + w2 * add_px
             avg_stop_dist = abs(avg_px - stop_px)
             total_scaled_raw = risk_usd / avg_stop_dist if avg_stop_dist > 0 else 0.0
-            if total_scaled_raw * avg_px > max_notional_by_hl * 0.95:
-                total_scaled_raw = (max_notional_by_hl * 0.95) / avg_px
+            if total_scaled_raw * avg_px > max_notional_allowed * 0.98:
+                total_scaled_raw = (max_notional_allowed * 0.98) / avg_px
             t1_sz = round_sz(total_scaled_raw * w1, sz_decimals)
             t2_sz = round_sz(total_scaled_raw * w2, sz_decimals)
             tot_sz = round_sz(t1_sz + t2_sz, sz_decimals)
@@ -425,8 +429,9 @@ def calculate_position_sizing(
         "recommended_size": size,
         "notional_usd": notional,
         "effective_leverage": eff_leverage,
+        "effective_max_leverage": effective_max_lev,
         "hl_max_leverage": max_leverage,
-        "capped_by_hl_max_leverage": capped_by_hl,
+        "capped_by_max_leverage": capped_by_lev,
         "planned_risk_usd": actual_risk_usd,
         "planned_risk_pct": round((actual_risk_usd / account_value_usd) * 100.0, 2) if account_value_usd > 0 else risk_pct,
         "tp1_px": round_px(tp1_px) if tp1_px else ref_tp1,

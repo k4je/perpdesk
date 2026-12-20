@@ -314,6 +314,7 @@ class PerpDeskService:
                 "standard_risk_pct": rules["standard_risk_pct"],
                 "high_conviction_risk_pct": rules["high_conviction_risk_pct"],
                 "max_risk_pct": rules["max_risk_pct"],
+                "preferred_max_leverage": rules["preferred_max_leverage"],
                 "max_open_positions": rules["max_open_positions"],
                 "max_open_risk_pct": rules["max_open_risk_pct"],
                 "allow_scaled_averaging": rules["allow_scaled_averaging"],
@@ -357,7 +358,9 @@ class PerpDeskService:
 
     # --- Chart & Liquidity Brief (for AI Technical Analysis) ---
 
-    def get_chart_and_liquidity(self, coin: str, side: str | None = None) -> dict[str, Any]:
+    def get_chart_and_liquidity(
+        self, coin: str, side: str | None = None, *, include_candles: bool = False
+    ) -> dict[str, Any]:
         dex, norm = parse_coin_dex(coin)
         rules = self.db.get_rules()
         now_ms = int(time.time() * 1000)
@@ -439,7 +442,10 @@ class PerpDeskService:
         if side and side.lower() == "short" and crowding["crowding_signal"] == "crowded_short_squeeze_risk":
             warnings.append("Crowded short positioning (negative funding) — elevated short-squeeze risk.")
 
-        return {
+        pref_max_lev = float(rules.get("preferred_max_leverage", 10.0))
+        eff_max_lev = min(ctx["max_leverage"], pref_max_lev) if pref_max_lev > 0 else ctx["max_leverage"]
+
+        out: dict[str, Any] = {
             "coin": exact_coin,
             "dex": dex or "main",
             "side_requested": side,
@@ -456,6 +462,8 @@ class PerpDeskService:
                 ),
                 "day_ntl_vlm_usd": ctx["day_ntl_vlm"],
                 "max_leverage": ctx["max_leverage"],
+                "effective_max_leverage": eff_max_lev,
+                "preferred_max_leverage": pref_max_lev,
                 "sz_decimals": ctx["sz_decimals"],
             },
             "btc_regime": btc_regime,
@@ -468,6 +476,39 @@ class PerpDeskService:
             "oi_and_crowding": crowding,
             "warnings": warnings,
         }
+        if include_candles:
+            from perpdesk.analytics import ema_series
+
+            def pack_series(raw: list[dict[str, Any]], bars: int = 72) -> list[dict[str, Any]]:
+                if not raw:
+                    return []
+                closes = [float(c["c"]) for c in raw]
+                e20 = ema_series(closes, 20)
+                e50 = ema_series(closes, 50)
+                start = max(0, len(raw) - bars)
+                packed = []
+                for i in range(start, len(raw)):
+                    c = raw[i]
+                    packed.append(
+                        {
+                            "t": c["t"],
+                            "o": round_px(c["o"]),
+                            "h": round_px(c["h"]),
+                            "l": round_px(c["l"]),
+                            "c": round_px(c["c"]),
+                            "v": round(c["v"], 2),
+                            "e20": round_px(e20[i]) if i >= 19 else None,
+                            "e50": round_px(e50[i]) if i >= 49 else None,
+                        }
+                    )
+                return packed
+
+            out["chart_series"] = {
+                "1h": pack_series(c_1h, 72),
+                "4h": pack_series(c_4h, 72),
+                "1d": pack_series(c_1d, 72),
+            }
+        return out
 
     # --- Trade Ticket Calculator + Optional Signal Logging ---
 

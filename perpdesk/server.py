@@ -335,7 +335,11 @@ class PerpDeskRequestHandler(BaseHTTPRequestHandler):
             coin = query.get("coin") or ""
             if not coin:
                 raise ValidationError("coin query param is required")
-            self._send_json(200, s.get_chart_and_liquidity(coin, side=query.get("side")))
+            inc_candles = (query.get("candles") or "").lower() in ("1", "true", "yes")
+            self._send_json(
+                200,
+                s.get_chart_and_liquidity(coin, side=query.get("side"), include_candles=inc_candles),
+            )
             return
 
         # Trade Ticket Calculator

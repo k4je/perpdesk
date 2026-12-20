@@ -150,6 +150,16 @@ _APP_HTML = r"""<!DOCTYPE html>
     background: #090d15; border: 1px solid var(--border); border-radius: 8px;
     padding: 12px; margin-top: 10px; font-size: 12.5px;
   }
+  .svg-chart-wrap {
+    margin: 10px 0 12px; background: #070b12; border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px 6px;
+  }
+  .chart-toolbar {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 8px; margin-bottom: 6px; font-size: 12px;
+  }
+  .chart-legend { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 11.5px; color: var(--muted); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 </style>
 </head>
@@ -787,6 +797,8 @@ function renderRules() {
       <div class="field"><label>Standard Risk %</label><input type="number" step="0.25" id="r-std-risk" value="${r.standard_risk_pct}"></div>
       <div class="field" style="margin-top:8px"><label>High-Conviction Risk %</label><input type="number" step="0.25" id="r-hi-risk" value="${r.high_conviction_risk_pct}"></div>
       <div class="field" style="margin-top:8px"><label>Hard Max Risk %</label><input type="number" step="0.25" id="r-max-risk" value="${r.max_risk_pct}"></div>
+      <div class="field" style="margin-top:8px"><label>Preferred Max Leverage (×)</label><input type="number" step="1" id="r-pref-lev" value="${r.preferred_max_leverage ?? 10}"></div>
+      <div class="muted" style="font-size:11px;margin-top:4px">Caps sizing at min(HL max leverage, this cap). Sizing is still driven by % risk &amp; stop distance.</div>
       <div class="field" style="margin-top:8px"><label>Max Open Positions</label><input type="number" step="1" id="r-max-pos" value="${r.max_open_positions}"></div>
       <div class="field" style="margin-top:8px"><label>Max Total Open Risk %</label><input type="number" step="0.5" id="r-max-open-risk" value="${r.max_open_risk_pct}"></div>
     </div>
@@ -848,6 +860,177 @@ async function pollWalletsNow() {
   } catch (e) { toast('Poll error: ' + e.message); }
 }
 
+let LAST_CHART_DATA = null;
+let ACTIVE_CHART_TF = '4h';
+let SHOW_L2_WALLS = true;
+
+function fmtPrice(p) {
+  if (p === null || p === undefined || Number.isNaN(Number(p))) return '--';
+  const n = Number(p);
+  const a = Math.abs(n);
+  if (a >= 1000) return n.toLocaleString(undefined, {minimumFractionDigits:1, maximumFractionDigits:1});
+  if (a >= 10) return n.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:3});
+  if (a >= 1) return n.toFixed(4);
+  return n.toFixed(5);
+}
+
+function switchChartTf(tf) {
+  ACTIVE_CHART_TF = tf;
+  renderChartSvg();
+}
+
+function toggleL2Walls(checked) {
+  SHOW_L2_WALLS = checked;
+  renderChartSvg();
+}
+
+function renderChartSvg() {
+  const container = document.getElementById('svg-chart-container');
+  if (!container || !LAST_CHART_DATA) return;
+  const d = LAST_CHART_DATA;
+  const series = (d.chart_series && d.chart_series[ACTIVE_CHART_TF]) || [];
+  const ta = (d.technicals && d.technicals[ACTIVE_CHART_TF]) || {};
+  const l2 = d.liquidity_orderbook || {};
+  if (!series.length) {
+    container.innerHTML = '<div class="muted" style="padding:18px;text-align:center">No candle data available for ' + esc(ACTIVE_CHART_TF) + '.</div>';
+    return;
+  }
+
+  document.querySelectorAll('.tf-btn').forEach(b => {
+    b.classList.toggle('primary', b.dataset.tf === ACTIVE_CHART_TF);
+  });
+
+  const W = 960, H = 350;
+  const padL = 12, padR = 92, padT = 18, padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  let lo = Infinity, hi = -Infinity;
+  for (const c of series) {
+    if (c.l < lo) lo = c.l;
+    if (c.h > hi) hi = c.h;
+    if (c.e20 && c.e20 < lo) lo = c.e20;
+    if (c.e20 && c.e20 > hi) hi = c.e20;
+    if (c.e50 && c.e50 < lo) lo = c.e50;
+    if (c.e50 && c.e50 > hi) hi = c.e50;
+  }
+  const span0 = Math.max(hi - lo, hi * 0.005 || 1);
+  // Include nearby swing levels within 15% of visible candle range
+  const resLevels = (ta.resistance_above || []).filter(lv => lv <= hi + span0 * 0.25 && lv >= lo - span0 * 0.1);
+  const supLevels = (ta.support_below || []).filter(lv => lv >= lo - span0 * 0.25 && lv <= hi + span0 * 0.1);
+  for (const lv of [...resLevels, ...supLevels]) {
+    if (lv < lo) lo = lv;
+    if (lv > hi) hi = lv;
+  }
+  const margin = Math.max((hi - lo) * 0.07, hi * 0.002);
+  lo -= margin; hi += margin;
+  const yOf = px => padT + ((hi - px) / (hi - lo)) * plotH;
+  const stepX = plotW / series.length;
+  const xOf = i => padL + (i + 0.5) * stepX;
+
+  let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" id="perp-svg">`;
+
+  // Horizontal grid lines (5 ticks)
+  for (let k = 0; k <= 4; k++) {
+    const px = hi - ((hi - lo) * k) / 4;
+    const y = yOf(px);
+    svg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#1c2538" stroke-width="1"/>`;
+    svg += `<text x="${W - padR + 6}" y="${(y + 4).toFixed(1)}" fill="#6f82a3" font-size="11" font-family="ui-monospace,monospace">${esc(fmtPrice(px))}</text>`;
+  }
+
+  // Time axis labels (every ~12 candles)
+  const labelEvery = Math.max(1, Math.floor(series.length / 6));
+  for (let i = 0; i < series.length; i += labelEvery) {
+    const dt = new Date(series[i].t);
+    const lbl = ACTIVE_CHART_TF === '1d'
+      ? dt.toLocaleDateString(undefined, {month:'short', day:'numeric'})
+      : dt.toLocaleDateString(undefined, {month:'numeric', day:'numeric'}) + ' ' + String(dt.getHours()).padStart(2,'0') + ':00';
+    svg += `<text x="${xOf(i).toFixed(1)}" y="${H - 7}" fill="#6f82a3" font-size="10.5" text-anchor="middle" font-family="ui-monospace,monospace">${esc(lbl)}</text>`;
+  }
+
+  // Swing Resistance & Support overlays
+  for (const lv of resLevels) {
+    const y = yOf(lv);
+    svg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#ef4444" stroke-opacity="0.7" stroke-width="1.2" stroke-dasharray="5,4"/>`;
+    svg += `<rect x="${W - padR + 2}" y="${(y - 8).toFixed(1)}" width="86" height="16" rx="3" fill="rgba(239,68,68,0.22)" stroke="#991b1b"/>`;
+    svg += `<text x="${W - padR + 6}" y="${(y + 3.5).toFixed(1)}" fill="#fca5a5" font-size="10.5" font-family="ui-monospace,monospace">R ${esc(fmtPrice(lv))}</text>`;
+  }
+  for (const lv of supLevels) {
+    const y = yOf(lv);
+    svg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#22c55e" stroke-opacity="0.7" stroke-width="1.2" stroke-dasharray="5,4"/>`;
+    svg += `<rect x="${W - padR + 2}" y="${(y - 8).toFixed(1)}" width="86" height="16" rx="3" fill="rgba(34,197,94,0.20)" stroke="#166534"/>`;
+    svg += `<text x="${W - padR + 6}" y="${(y + 3.5).toFixed(1)}" fill="#86efac" font-size="10.5" font-family="ui-monospace,monospace">S ${esc(fmtPrice(lv))}</text>`;
+  }
+
+  // L2 Order Book Walls (only those within visible y-range)
+  if (SHOW_L2_WALLS && l2.available) {
+    const drawWalls = (walls, color, labelPrefix) => {
+      for (const w of (walls || [])) {
+        if (w.px < lo || w.px > hi) continue;
+        const y = yOf(w.px);
+        const kUsd = w.usd >= 1e6 ? (w.usd / 1e6).toFixed(1) + 'M' : Math.round(w.usd / 1e3) + 'k';
+        svg += `<line x1="${W - padR - 140}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${color}" stroke-opacity="0.85" stroke-width="2" stroke-dasharray="2,2"/>`;
+        svg += `<text x="${W - padR - 144}" y="${(y + 3.5).toFixed(1)}" fill="${color}" font-size="10" text-anchor="end" font-family="ui-monospace,monospace">${labelPrefix} $${kUsd} @ ${esc(fmtPrice(w.px))}</text>`;
+      }
+    };
+    drawWalls(l2.top_ask_walls, '#f472b6', 'ASK');
+    drawWalls(l2.top_bid_walls, '#2dd4bf', 'BID');
+  }
+
+  // EMA 50 & EMA 20 polylines
+  const buildPath = key => {
+    let pts = [];
+    series.forEach((c, i) => {
+      if (c[key] !== null && c[key] !== undefined) pts.push(`${xOf(i).toFixed(1)},${yOf(c[key]).toFixed(1)}`);
+    });
+    return pts.join(' ');
+  };
+  const p50 = buildPath('e50');
+  const p20 = buildPath('e20');
+  if (p50) svg += `<polyline fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-opacity="0.9" points="${p50}"/>`;
+  if (p20) svg += `<polyline fill="none" stroke="#38bdf8" stroke-width="1.6" stroke-opacity="0.95" points="${p20}"/>`;
+
+  // Candlesticks + invisible hover hitbars
+  const bodyW = Math.max(2, Math.min(stepX * 0.66, 10));
+  series.forEach((c, i) => {
+    const x = xOf(i);
+    const up = c.c >= c.o;
+    const col = up ? '#22c55e' : '#ef4444';
+    const yH = yOf(c.h), yL = yOf(c.l), yO = yOf(c.o), yC = yOf(c.c);
+    const top = Math.min(yO, yC);
+    const bh = Math.max(Math.abs(yC - yO), 1.4);
+    svg += `<line x1="${x.toFixed(1)}" y1="${yH.toFixed(1)}" x2="${x.toFixed(1)}" y2="${yL.toFixed(1)}" stroke="${col}" stroke-width="1.1"/>`;
+    svg += `<rect x="${(x - bodyW/2).toFixed(1)}" y="${top.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${bh.toFixed(1)}" fill="${col}" rx="0.8"/>`;
+    svg += `<rect x="${(x - stepX/2).toFixed(1)}" y="${padT}" width="${stepX.toFixed(1)}" height="${plotH}" fill="transparent" onmouseenter="showCandleTip(${i})" onclick="showCandleTip(${i})"/>`;
+  });
+
+  // Current Mark Price pill
+  const mark = d.market.mark_px;
+  if (mark >= lo && mark <= hi) {
+    const ym = yOf(mark);
+    svg += `<line x1="${padL}" y1="${ym.toFixed(1)}" x2="${W - padR}" y2="${ym.toFixed(1)}" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="3,3"/>`;
+    svg += `<rect x="${W - padR + 2}" y="${(ym - 9).toFixed(1)}" width="86" height="18" rx="4" fill="#38bdf8"/>`;
+    svg += `<text x="${W - padR + 6}" y="${(ym + 4).toFixed(1)}" fill="#04121e" font-size="11" font-weight="700" font-family="ui-monospace,monospace">${esc(fmtPrice(mark))}</text>`;
+  }
+
+  svg += '</svg>';
+  container.innerHTML = svg;
+  showCandleTip(series.length - 1);
+}
+
+function showCandleTip(idx) {
+  const el = document.getElementById('chart-hover-tip');
+  if (!el || !LAST_CHART_DATA) return;
+  const series = (LAST_CHART_DATA.chart_series && LAST_CHART_DATA.chart_series[ACTIVE_CHART_TF]) || [];
+  const c = series[idx];
+  if (!c) return;
+  const dt = new Date(c.t).toLocaleString(undefined, {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
+  const cls = c.c >= c.o ? 'pos' : 'neg';
+  el.innerHTML = `<span class="muted">${esc(dt)}</span> · O <strong>${fmtPrice(c.o)}</strong> H <strong>${fmtPrice(c.h)}</strong> L <strong>${fmtPrice(c.l)}</strong> C <strong class="${cls}">${fmtPrice(c.c)}</strong>` +
+    (c.e20 ? ` · <span style="color:#38bdf8">EMA20 ${fmtPrice(c.e20)}</span>` : '') +
+    (c.e50 ? ` · <span style="color:#f59e0b">EMA50 ${fmtPrice(c.e50)}</span>` : '');
+}
+
 async function runLiveChartScan() {
   const coin = document.getElementById('scan-coin').value.trim();
   const side = document.getElementById('scan-side').value;
@@ -856,22 +1039,52 @@ async function runLiveChartScan() {
   out.classList.remove('hidden');
   out.innerHTML = '<div class="muted">Fetching live Hyperliquid candles, L2 order book, OI &amp; funding...</div>';
   try {
-    const q = '/chart?coin=' + encodeURIComponent(coin) + (side ? '&side=' + side : '');
+    const q = '/chart?candles=1&coin=' + encodeURIComponent(coin) + (side ? '&side=' + side : '');
     const d = await api(q);
+    LAST_CHART_DATA = d;
     const l2 = d.liquidity_orderbook;
     const t4 = d.technicals['4h'];
     const t1d = d.technicals['1d'];
     const t1h = d.technicals['1h'];
     const cr = d.oi_and_crowding;
+    const effLev = d.market.effective_max_leverage ?? d.market.max_leverage;
+    const hlLev = d.market.max_leverage;
+    const levText = effLev < hlLev
+      ? `Lev Cap ${effLev}x (HL ${hlLev}x)`
+      : `Max Lev ${effLev}x (HL ${hlLev}x)`;
     out.innerHTML = `
-      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px">
         <strong style="font-size:16px">${esc(d.coin)}</strong>
         <span class="pill blue">Mark ${d.market.mark_px}</span>
-        <span class="pill">Max Lev ${d.market.max_leverage}x</span>
+        <span class="pill" title="Sizing uses % risk & stop distance, capped by min(HL max leverage, your Preferred Max Leverage rule)">${esc(levText)}</span>
         ${tierBadge(d.token_tier)}
         <span class="pill ${l2.gate_status==='pass'?'green':l2.gate_status==='fail'?'red':'amber'}">Liq Gate: ${esc(l2.gate_status)} (${esc(l2.gate_note)})</span>
         <span class="pill">BTC 4H: ${esc(d.btc_regime.trend_4h)} (${d.btc_regime.close})</span>
       </div>
+
+      <div class="svg-chart-wrap">
+        <div class="chart-toolbar">
+          <div style="display:flex;gap:6px;align-items:center">
+            <button class="sm tf-btn" data-tf="1h" onclick="switchChartTf('1h')">1H</button>
+            <button class="sm tf-btn primary" data-tf="4h" onclick="switchChartTf('4h')">4H</button>
+            <button class="sm tf-btn" data-tf="1d" onclick="switchChartTf('1d')">1D</button>
+            <label style="display:inline-flex;align-items:center;gap:4px;margin-left:6px;color:var(--muted);cursor:pointer">
+              <input type="checkbox" ${SHOW_L2_WALLS?'checked':''} onchange="toggleL2Walls(this.checked)"> L2 Walls
+            </label>
+          </div>
+          <div class="chart-legend">
+            <span><span class="dot" style="background:#38bdf8"></span>EMA 20</span>
+            <span><span class="dot" style="background:#f59e0b"></span>EMA 50</span>
+            <span><span class="dot" style="background:#ef4444"></span>Swing Res</span>
+            <span><span class="dot" style="background:#22c55e"></span>Swing Sup</span>
+            <span><span class="dot" style="background:#f472b6"></span>Ask Wall</span>
+            <span><span class="dot" style="background:#2dd4bf"></span>Bid Wall</span>
+          </div>
+        </div>
+        <div id="chart-hover-tip" class="mono" style="font-size:11.5px;margin-bottom:4px"></div>
+        <div id="svg-chart-container"></div>
+      </div>
+
       <div class="grid-3">
         <div>
           <strong>Structure (1D / 4H / 1H)</strong><br>
@@ -898,6 +1111,7 @@ async function runLiveChartScan() {
       </div>
       ${d.warnings.length ? `<div style="margin-top:8px;color:var(--amber)"><strong>Warnings:</strong> ${esc(d.warnings.join(' | '))}</div>` : ''}
     `;
+    renderChartSvg();
   } catch (e) {
     out.innerHTML = `<div class="neg">Error: ${esc(e.message)}</div>`;
   }
@@ -1115,6 +1329,7 @@ async function saveRules() {
     standard_risk_pct: Number(document.getElementById('r-std-risk').value),
     high_conviction_risk_pct: Number(document.getElementById('r-hi-risk').value),
     max_risk_pct: Number(document.getElementById('r-max-risk').value),
+    preferred_max_leverage: Number(document.getElementById('r-pref-lev').value),
     max_open_positions: Number(document.getElementById('r-max-pos').value),
     max_open_risk_pct: Number(document.getElementById('r-max-open-risk').value),
     allow_scaled_averaging: document.getElementById('r-scale-avg').checked,
