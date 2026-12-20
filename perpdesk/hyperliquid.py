@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -36,6 +37,7 @@ class HyperliquidClient:
     def __init__(self, url: str = "https://api.hyperliquid.xyz/info", timeout: float = 12.0):
         self.url = url
         self.timeout = timeout
+        self._outcome_meta_cache: tuple[float, dict[int, dict[str, Any]]] | None = None
 
     def post(self, payload: dict[str, Any]) -> Any:
         data = json.dumps(payload).encode("utf-8")
@@ -221,6 +223,23 @@ class HyperliquidClient:
 
     def get_delegator_summary(self, address: str) -> dict[str, Any]:
         return self.post({"type": "delegatorSummary", "user": address}) or {}
+
+    def get_outcome_meta(self, cache_ttl_seconds: float = 300.0) -> dict[int, dict[str, Any]]:
+        """Return {outcome_id: outcome_dict} from Hyperliquid HIP-4 outcomeMeta (cached)."""
+        now = time.monotonic()
+        if self._outcome_meta_cache and (now - self._outcome_meta_cache[0]) < cache_ttl_seconds:
+            return self._outcome_meta_cache[1]
+        raw = self.post({"type": "outcomeMeta"}) or {}
+        by_id: dict[int, dict[str, Any]] = {}
+        for item in raw.get("outcomes") or []:
+            oid = item.get("outcome")
+            if oid is not None:
+                try:
+                    by_id[int(oid)] = item
+                except (TypeError, ValueError):
+                    continue
+        self._outcome_meta_cache = (now, by_id)
+        return by_id
 
 
 def _flt(val: Any) -> float:

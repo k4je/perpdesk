@@ -643,6 +643,82 @@ class PerpDeskTests(unittest.TestCase):
         self.assertEqual(inserted["tweet_url"], "https://x.com/example_momentum/status/42")
         self.assertIn("signal_logging_guidance", self.service.get_scan_config(include_live_book=False))
 
+    def test_hip4_excluded_from_perp_journal_and_decoded_read_only(self) -> None:
+        # 1. HIP-4 fills (#715021) must never leak into perp closed trades
+        t0 = 1797700000000
+        fills = [
+            {"coin": "#715021", "side": "B", "sz": "100.0", "px": "0.361", "fee": "0.0", "closedPnl": "0.0", "time": t0, "tid": 1},
+            {"coin": "#715021", "side": "A", "sz": "100.0", "px": "0.84", "fee": "0.0", "closedPnl": "0.0", "time": t0 + 3600000, "tid": 2},
+        ]
+        rolled = rollup_closed_trades(fills, [], tz_name="America/New_York", min_end_ts_ms=0)
+        self.assertEqual(rolled, [])
+
+        # 2. Live book excludes HIP-4 from whole_account_usd and resting_entries, but decodes hip4_outcomes
+        class Hip4HL(FakeHyperliquidClient):
+            def get_all_mids(self, dex: str = "") -> dict[str, float]:
+                return {"HYPE": 60.0, "BTC": 50000.0, "ZEC": 700.0, "#715021": 0.36091}
+
+            def get_spot_state(self, address: str) -> dict[str, Any]:
+                return {
+                    "balances": [
+                        {"coin": "USDC", "total": "880.0"},
+                        {"coin": "HYPE", "total": "2.0"},
+                        {"coin": "MAX", "total": "9999.0"},
+                        {"coin": "+715021", "total": "100.0", "hold": "100.0", "entryNtl": "36.1"},
+                    ]
+                }
+
+            def get_open_orders(self, address: str, dex: str = "") -> list[dict[str, Any]]:
+                if dex:
+                    return []
+                return super().get_open_orders(address, dex) + [
+                    {
+                        "coin": "#715021",
+                        "side": "A",
+                        "reduceOnly": False,
+                        "isTrigger": False,
+                        "orderType": "Limit",
+                        "limitPx": "0.84",
+                        "sz": "100.0",
+                    }
+                ]
+
+            def get_outcome_meta(self, cache_ttl_seconds: float = 300.0) -> dict[int, dict[str, Any]]:
+                return {
+                    71502: {
+                        "outcome": 71502,
+                        "name": "template:sportsContestWinner",
+                        "description": (
+                            "competition:NFL|participantA:Minnesota Vikings|participantB:Detroit Lions|"
+                            "scheduledStart:20261221-0120|shortNameA:MIN|shortNameB:DET|sport:Football"
+                        ),
+                        "sideSpecs": [
+                            {"name": "template:{shortNameA}"},
+                            {"name": "template:{shortNameB}"},
+                        ],
+                    }
+                }
+
+        svc = PerpDeskService(self.db, Hip4HL(), self.settings)
+        lb = svc.get_live_book()
+        # Whole account stays strictly USDC (880) + HYPE (2 * 60) = $1000.00 (HIP-4 excluded!)
+        self.assertAlmostEqual(lb["whole_account_usd"], 1000.0, places=2)
+        # Resting perp entries must NOT include #715021
+        self.assertEqual(lb["resting_entries"], [])
+        # Decoded read-only HIP-4 outcome
+        self.assertEqual(len(lb["hip4_outcomes"]), 1)
+        h = lb["hip4_outcomes"][0]
+        self.assertEqual(h["market"], "NFL: Minnesota Vikings vs Detroit Lions")
+        self.assertEqual(h["side_label"], "DET")
+        self.assertEqual(h["detail"], "2026-12-21")
+        self.assertAlmostEqual(h["shares"], 100.0, places=2)
+        self.assertAlmostEqual(h["cost_usd"], 36.1, places=2)
+        self.assertAlmostEqual(h["value_usd"], 36.09, places=2)
+        self.assertAlmostEqual(h["unrealized_pnl"], -0.01, places=2)
+        self.assertEqual(len(h["resting_orders"]), 1)
+        self.assertEqual(h["resting_orders"][0]["side"], "Sell")
+        self.assertAlmostEqual(h["resting_orders"][0]["limit_px"], 0.84, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

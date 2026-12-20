@@ -161,6 +161,14 @@ _APP_HTML = r"""<!DOCTYPE html>
   .chart-legend { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 11.5px; color: var(--muted); }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .sig-table { width: 100%; border-collapse: collapse; }
+  .sig-table th, .sig-table td { padding: 9px 8px; vertical-align: top; }
+  .sig-sources { display: flex; flex-wrap: wrap; gap: 3px 6px; max-width: 155px; line-height: 1.35; overflow-wrap: anywhere; }
+  .sig-levels { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; line-height: 1.45; }
+  .sig-notes { font-size: 12.5px; line-height: 1.45; min-width: 220px; overflow-wrap: break-word; }
+  .sig-sub { font-size: 11px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
+  .hip4-box { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--border); }
+  .hip4-hdr { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12.5px; font-weight: 700; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -542,19 +550,21 @@ function renderJournal() {
   const sb = STATE.scoreboard;
   const tot = sb.totals;
   const lb = STATE.live_book;
+  const hip4Sub = (lb && lb.hip4_total_value_usd > 0) ? ` · HIP-4 ${fmtUsd(lb.hip4_total_value_usd)} excl.` : '';
   document.getElementById('kpi-strip').innerHTML = `
-    <div class="kpi"><div class="lbl">Whole Account</div><div class="val">${lb ? fmtUsd(lb.whole_account_usd) : '--'}</div><div class="sub">${lb ? `USDC ${fmtUsd(lb.spot_usdc)} · HYPE ${lb.spot_hype}` : (STATE.live_error || 'Live offline')}</div></div>
+    <div class="kpi"><div class="lbl">Whole Account</div><div class="val">${lb ? fmtUsd(lb.whole_account_usd) : '--'}</div><div class="sub">${lb ? `USDC ${fmtUsd(lb.spot_usdc)} · HYPE ${lb.spot_hype}${hip4Sub}` : (STATE.live_error || 'Live offline')}</div></div>
     <div class="kpi"><div class="lbl">Closed Trades (v1)</div><div class="val">${tot.closed_trades}</div><div class="sub">${tot.wins}W / ${tot.losses}L (${tot.win_rate_pct}%)</div></div>
     <div class="kpi"><div class="lbl">Net P&amp;L (ex-Fund)</div><div class="val ${pnlCls(tot.net_ex_funding)}">${fmtUsd(tot.net_ex_funding, true)}</div><div class="sub">Funding: ${fmtUsd(tot.funding, true)}</div></div>
     <div class="kpi"><div class="lbl">Net P&amp;L (incl-Fund)</div><div class="val ${pnlCls(tot.net_incl_funding)}">${fmtUsd(tot.net_incl_funding, true)}</div><div class="sub">Best: ${esc(tot.biggest_win || '--')}</div></div>
     <div class="kpi"><div class="lbl">Open Exposure</div><div class="val">${lb ? lb.open_positions_count + ' pos' : '--'}</div><div class="sub">${lb ? `Risk ${fmtUsd(lb.total_open_risk_usd)} (${lb.total_open_risk_pct}%)` : '--'}</div></div>
   `;
 
-  // Open positions
+  // Open positions (+ optional auto-hiding read-only HIP-4 Outcomes strip)
   const ob = document.getElementById('open-positions-box');
+  const hip4List = (lb && lb.hip4_outcomes) || [];
   if (!lb) {
     ob.innerHTML = `<div class="muted">Live book unavailable: ${esc(STATE.live_error || 'offline')}</div>`;
-  } else if (!lb.open_positions.length && !lb.resting_entries.length) {
+  } else if (!lb.open_positions.length && !lb.resting_entries.length && !hip4List.length) {
     ob.innerHTML = '<div class="muted">No open perp positions or resting entry orders on Hyperliquid.</div>';
   } else {
     let html = '';
@@ -575,10 +585,36 @@ function renderJournal() {
         </tr>`;
       }
       html += '</tbody></table>';
+    } else {
+      html += '<div class="muted">No open perp positions on Hyperliquid.</div>';
     }
     if (lb.resting_entries.length) {
-      html += `<div style="margin-top:8px;font-size:12px" class="muted"><strong>Resting Entries:</strong> ` +
+      html += `<div style="margin-top:8px;font-size:12px" class="muted"><strong>Resting Perp Entries:</strong> ` +
         lb.resting_entries.map(r => `${esc(r.coin)} ${esc(r.side)} ${r.size} @ ${r.limit_px}`).join(' · ') + '</div>';
+    }
+    if (hip4List.length) {
+      html += `<div class="hip4-box">
+        <div class="hip4-hdr">
+          <span>Open HIP-4 Outcomes</span>
+          <span class="pill">Read-Only · Excl. from Perp 1R &amp; Journal</span>
+        </div>
+        <table><thead><tr><th>Market</th><th>Side</th><th class="num">Shares</th><th class="num">Avg Cost</th><th class="num">Mark</th><th class="num">Value</th><th class="num">uPnL</th><th>Resting Orders</th></tr></thead><tbody>`;
+      for (const h of hip4List) {
+        const ordersTxt = (h.resting_orders || []).length
+          ? h.resting_orders.map(o => `${esc(o.side)} ${o.size} @ ${o.limit_px}`).join(' · ')
+          : '<span class="muted">--</span>';
+        html += `<tr>
+          <td><strong>${esc(h.market)}</strong>${h.detail ? `<div class="sig-sub">${esc(h.detail)} · <span class="mono">${esc(h.coin)}</span></div>` : `<div class="sig-sub mono">${esc(h.coin)}</div>`}</td>
+          <td><span class="pill purple">${esc(h.side_label)}</span></td>
+          <td class="num">${h.shares}</td>
+          <td class="num">${h.avg_cost_px !== null ? h.avg_cost_px : '--'}</td>
+          <td class="num">${h.mark_px !== null ? h.mark_px : '--'}</td>
+          <td class="num">${h.value_usd !== null ? fmtUsd(h.value_usd) : '--'}</td>
+          <td class="num ${pnlCls(h.unrealized_pnl)}">${h.unrealized_pnl !== null ? fmtUsd(h.unrealized_pnl, true) : '--'}</td>
+          <td style="font-size:12px">${ordersTxt}</td>
+        </tr>`;
+      }
+      html += '</tbody></table></div>';
     }
     ob.innerHTML = html;
   }
@@ -692,14 +728,15 @@ function signalTweetUrls(s) {
 
 function renderSignalSources(s, knownHandles) {
   const list = s.sources || [];
-  if (!list.length) return '--';
-  return list.map(src => {
+  if (!list.length) return '<span class="muted">--</span>';
+  const items = list.map(src => {
     const clean = String(src || '').trim().replace(/^@/, '');
     if (clean && knownHandles.has(clean.toLowerCase())) {
       return `<a href="https://x.com/${encodeURIComponent(clean)}" target="_blank" rel="noopener noreferrer" title="Open @${esc(clean)} on X">@${esc(clean)}</a>`;
     }
-    return esc(src);
-  }).join(' + ');
+    return `<span>${esc(src)}</span>`;
+  });
+  return `<div class="sig-sources">${items.join('')}</div>`;
 }
 
 function renderSignalTweetLinks(s) {
@@ -720,30 +757,63 @@ function renderSignalTweetLinks(s) {
   }).join('') + `</div>`;
 }
 
+function renderSignalLevels(s) {
+  const hasEntry = s.entry_px !== null && s.entry_px !== undefined;
+  const hasStop = s.stop_px !== null && s.stop_px !== undefined;
+  const hasTp = (s.tp1_px !== null && s.tp1_px !== undefined) || (s.tp2_px !== null && s.tp2_px !== undefined);
+  if (!hasEntry && !hasStop && !hasTp) return '<span class="muted">--</span>';
+  const line1 = hasEntry
+    ? `<div><span class="muted">E</span> <strong>${s.entry_px}</strong>${s.add_px ? ` <span class="muted">· Add</span> ${s.add_px}` : ''}</div>`
+    : '';
+  const tpStr = hasTp ? `${s.tp1_px ?? '--'}${s.tp2_px ? '/' + s.tp2_px : ''}` : '';
+  const line2Parts = [];
+  if (hasStop) line2Parts.push(`<span class="muted">SL</span> ${s.stop_px}`);
+  if (tpStr) line2Parts.push(`<span class="muted">TP</span> ${tpStr}`);
+  const line2 = line2Parts.length ? `<div>${line2Parts.join(' <span class="muted">·</span> ')}</div>` : '';
+  return `<div class="sig-levels">${line1}${line2}</div>`;
+}
+
+function renderSignalNotes(s) {
+  const ta = String(s.ta_summary || '').trim();
+  const th = String(s.thesis || '').trim();
+  if (ta && th && ta !== th) {
+    return `<div class="sig-notes"><div>${esc(ta)}</div><div class="sig-sub"><strong>Lead:</strong> ${esc(th)}</div></div>`;
+  }
+  return `<div class="sig-notes">${esc(ta || th || '--')}</div>`;
+}
+
 function renderSignals() {
   const sBox = document.getElementById('signals-box');
   const knownHandles = new Set((STATE.x_accounts || []).map(a => String(a.handle || '').toLowerCase()).filter(Boolean));
   if (!STATE.signals.length) {
     sBox.innerHTML = '<div class="muted">No signals logged yet. When Grok evaluates ideas via Perp Desk MCP, they appear here.</div>';
   } else {
-    sBox.innerHTML = `<table><thead><tr><th>Time (UTC)</th><th>Coin</th><th>Side</th><th>Sources</th><th>Tweet</th><th>Cat</th><th class="num">Entry / Add</th><th class="num">SL / TP1 / TP2</th><th>Liq</th><th>Status</th><th>TA / Thesis</th></tr></thead><tbody>` +
-      STATE.signals.map(s => `<tr>
-        <td style="font-size:11px;white-space:nowrap">${esc(s.created_at.replace('T',' ').slice(0,16))}</td>
-        <td><strong>${esc(s.coin)}</strong></td>
-        <td><span class="pill ${s.side==='long'?'green':'red'}">${esc(s.side)}</span></td>
-        <td style="white-space:nowrap">${renderSignalSources(s, knownHandles)}</td>
+    sBox.innerHTML = `<table class="sig-table"><thead><tr><th>Time</th><th>Setup</th><th>Sources</th><th>Tweet</th><th>Levels</th><th>Status</th><th>TA / Thesis</th></tr></thead><tbody>` +
+      STATE.signals.map(s => {
+        const ts = String(s.created_at || '');
+        const day = ts.slice(5, 10);
+        const hm = ts.slice(11, 16);
+        const liq = s.liquidity && s.liquidity.gate_status
+          ? `<div style="margin-top:4px"><span class="pill ${s.liquidity.gate_status==='pass'?'green':s.liquidity.gate_status==='fail'?'red':'amber'}">Liq: ${esc(s.liquidity.gate_status)}</span></div>`
+          : '';
+        return `<tr>
+        <td style="font-size:11px;white-space:nowrap" title="${esc(ts)}"><div>${esc(day)}</div><div class="muted">${esc(hm)} UTC</div></td>
+        <td style="white-space:nowrap">
+          <div style="display:flex;align-items:center;gap:5px"><strong>${esc(s.coin)}</strong><span class="pill ${s.side==='long'?'green':'red'}">${esc(s.side)}</span></div>
+          <div style="margin-top:4px">${catBadge(s.category)}</div>
+        </td>
+        <td>${renderSignalSources(s, knownHandles)}</td>
         <td>${renderSignalTweetLinks(s)}</td>
-        <td>${catBadge(s.category)}</td>
-        <td class="num">${s.entry_px ?? '--'}${s.add_px ? ' / ' + s.add_px : ''}</td>
-        <td class="num">${s.stop_px ?? '--'} / ${s.tp1_px ?? '--'} / ${s.tp2_px ?? '--'}</td>
-        <td>${s.liquidity && s.liquidity.gate_status ? `<span class="pill ${s.liquidity.gate_status==='pass'?'green':s.liquidity.gate_status==='fail'?'red':'amber'}">${esc(s.liquidity.gate_status)}</span>` : '--'}</td>
-        <td>
+        <td>${renderSignalLevels(s)}</td>
+        <td style="white-space:nowrap">
           <select style="padding:3px 5px;font-size:11px" onchange="setSignalStatus(${s.id}, this.value)">
             ${['surfaced','taken','passed','expired'].map(st => `<option value="${st}" ${s.status===st?'selected':''}>${st}</option>`).join('')}
           </select>
+          ${liq}
         </td>
-        <td style="font-size:12px;max-width:280px">${esc(s.ta_summary || s.thesis)}</td>
-      </tr>`).join('') + '</tbody></table>';
+        <td>${renderSignalNotes(s)}</td>
+      </tr>`;
+      }).join('') + '</tbody></table>';
   }
 
   const wBox = document.getElementById('wallet-events-box');
@@ -757,7 +827,7 @@ function renderSignals() {
         <td><span class="pill blue">${esc(e.event_type)}</span></td>
         <td><strong>${esc(e.coin)}</strong></td>
         <td>${esc(e.side)}</td>
-        <td class="mono" style="font-size:11px">${esc(JSON.stringify(e.details))}</td>
+        <td class="mono" style="font-size:11px;overflow-wrap:anywhere">${esc(JSON.stringify(e.details))}</td>
       </tr>`).join('') + '</tbody></table>';
   }
 }

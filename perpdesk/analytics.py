@@ -463,13 +463,13 @@ def rollup_closed_trades(
 ) -> list[dict[str, Any]]:
     """Group Hyperliquid perp fills into whole closed trades (open -> flat, splitting flips).
 
-    Excludes spot fills (coins starting with '@' or containing '/').
+    Excludes spot fills ('@', '/') and HIP-4 outcome fills ('#', '+').
     """
     tz = ZoneInfo(tz_name)
     perp_fills = []
     for f in fills or []:
         coin = str(f.get("coin") or "")
-        if not coin or coin.startswith("@") or "/" in coin:
+        if not coin or coin.startswith(("@", "#", "+")) or "/" in coin:
             continue
         perp_fills.append(f)
 

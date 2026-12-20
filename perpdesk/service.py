@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -30,6 +31,53 @@ class ValidationError(ValueError):
 
 class NotFoundError(KeyError):
     pass
+
+
+def _decode_hip4_outcome(outcome_obj: dict[str, Any] | None, side_idx: int, encoding: str) -> tuple[str, str, str]:
+    """Decode Hyperliquid HIP-4 outcomeMeta entry into (market_title, side_label, detail_note)."""
+    default_side = "Yes" if side_idx == 0 else "No"
+    if not outcome_obj:
+        return f"HIP-4 #{encoding}", default_side, ""
+
+    raw_name = str(outcome_obj.get("name") or "").strip()
+    raw_desc = str(outcome_obj.get("description") or "").strip()
+
+    kv: dict[str, str] = {}
+    if "|" in raw_desc and ":" in raw_desc:
+        for part in raw_desc.split("|"):
+            if ":" in part:
+                k, v = part.split(":", 1)
+                kv[k.strip()] = v.strip()
+
+    def fill_template(tmpl: str) -> str:
+        s = tmpl[len("template:"):] if tmpl.startswith("template:") else tmpl
+        return re.sub(r"\{([A-Za-z0-9_]+)\}", lambda m: kv.get(m.group(1), m.group(0)), s).strip()
+
+    side_specs = outcome_obj.get("sideSpecs") or []
+    side_label = default_side
+    if 0 <= side_idx < len(side_specs):
+        raw_side = str((side_specs[side_idx] or {}).get("name") or "").strip()
+        if raw_side:
+            side_label = fill_template(raw_side)
+
+    detail = ""
+    if raw_name.startswith("template:") and (kv.get("participantA") or kv.get("shortNameA")):
+        prefix = kv.get("competition") or kv.get("sport") or ""
+        a = kv.get("participantA") or kv.get("shortNameA") or ""
+        b = kv.get("participantB") or kv.get("shortNameB") or ""
+        matchup = f"{a} vs {b}".strip()
+        market = f"{prefix}: {matchup}" if prefix else matchup
+        sched = kv.get("scheduledStart") or ""
+        if len(sched) >= 8 and sched[:8].isdigit():
+            detail = f"{sched[:4]}-{sched[4:6]}-{sched[6:8]}"
+    elif raw_name and not raw_name.startswith("template:"):
+        market = fill_template(raw_name)
+        if raw_desc and not kv:
+            detail = raw_desc[:120]
+    else:
+        market = f"HIP-4 #{encoding}"
+
+    return market, side_label, detail
 
 
 class PerpDeskService:
@@ -112,25 +160,36 @@ class PerpDeskService:
                 "open_positions": [],
                 "open_positions_count": 0,
                 "resting_entries": [],
+                "hip4_outcomes": [],
+                "hip4_total_value_usd": 0.0,
                 "total_open_risk_usd": 0.0,
                 "total_open_risk_pct": 0.0,
                 "tilt": tilt,
                 "unconfigured": True,
             }
 
-        # Whole account value = spot USDC total + spot HYPE at mid (exclude MAX, never add perp equity)
+        # Whole account value = spot USDC total + spot HYPE at mid (exclude MAX & HIP-4 outcomes; never add perp equity)
         spot = self.hl.get_spot_state(address)
         balances = spot.get("balances") or []
         usdc_total = 0.0
         hype_total = 0.0
+        hip4_balances: dict[str, dict[str, float]] = {}
         for b in balances:
-            coin = str(b.get("coin") or "").upper()
+            raw_coin = str(b.get("coin") or "").strip()
+            coin_u = raw_coin.upper()
             tot = float(b.get("total") or 0.0)
-            if coin == "USDC":
+            if coin_u == "USDC":
                 usdc_total += tot
-            elif coin == "HYPE":
+            elif coin_u == "HYPE":
                 hype_total += tot
+            elif raw_coin.startswith("+") and raw_coin[1:].isdigit() and tot > 1e-12:
+                hip4_balances[raw_coin[1:]] = {
+                    "total": tot,
+                    "hold": float(b.get("hold") or 0.0),
+                    "entry_ntl": float(b.get("entryNtl") or 0.0),
+                }
 
+        mids: dict[str, float] | None = None
         hype_mid = 0.0
         if hype_total > 0:
             try:
@@ -142,6 +201,7 @@ class PerpDeskService:
 
         positions: list[dict[str, Any]] = []
         resting_entries: list[dict[str, Any]] = []
+        hip4_orders_by_enc: dict[str, list[dict[str, Any]]] = {}
         total_open_risk_usd = 0.0
 
         for dex in dexes:
@@ -160,7 +220,20 @@ class PerpDeskService:
             stops_by_coin: dict[str, list[dict[str, Any]]] = {}
             tps_by_coin: dict[str, list[dict[str, Any]]] = {}
             for o in orders:
-                ocoin = str(o.get("coin") or "")
+                ocoin = str(o.get("coin") or "").strip()
+                if ocoin.startswith("#") and ocoin[1:].isdigit():
+                    if not dex:
+                        hip4_orders_by_enc.setdefault(ocoin[1:], []).append(
+                            {
+                                "side": "Buy" if str(o.get("side") or "").upper() == "B" else "Sell",
+                                "limit_px": round_px(float(o.get("limitPx") or 0.0)),
+                                "size": float(o.get("sz") or 0.0),
+                                "order_type": o.get("orderType") or "Limit",
+                            }
+                        )
+                    continue
+                if ocoin.startswith("@") or "/" in ocoin:
+                    continue
                 is_ro = bool(o.get("reduceOnly"))
                 is_trig = bool(o.get("isTrigger"))
                 otype = str(o.get("orderType") or "").lower()
@@ -236,6 +309,58 @@ class PerpDeskService:
                     }
                 )
 
+        # Decode open HIP-4 outcome positions (read-only visibility; excluded from perp 1R & journal)
+        hip4_outcomes: list[dict[str, Any]] = []
+        hip4_total_value_usd = 0.0
+        hip4_encs = sorted(set(hip4_balances.keys()) | set(hip4_orders_by_enc.keys()))
+        if hip4_encs:
+            if mids is None:
+                try:
+                    mids = self.hl.get_all_mids("")
+                except Exception:
+                    mids = {}
+            outcome_meta: dict[int, dict[str, Any]] = {}
+            if hasattr(self.hl, "get_outcome_meta"):
+                try:
+                    outcome_meta = self.hl.get_outcome_meta()
+                except Exception as e:
+                    log.warning("Failed reading HIP-4 outcomeMeta: %s", e)
+
+            for enc in hip4_encs:
+                enc_int = int(enc)
+                outcome_id = enc_int // 10
+                side_idx = enc_int % 10
+                market, side_label, detail = _decode_hip4_outcome(outcome_meta.get(outcome_id), side_idx, enc)
+                bal = hip4_balances.get(enc) or {"total": 0.0, "hold": 0.0, "entry_ntl": 0.0}
+                shares = bal["total"]
+                cost_usd = bal["entry_ntl"]
+                mark_val = (mids or {}).get(f"#{enc}")
+                mark_px = float(mark_val) if mark_val is not None else None
+                value_usd = round(shares * mark_px, 2) if (mark_px is not None and shares > 0) else None
+                if value_usd is not None:
+                    hip4_total_value_usd += value_usd
+                upnl = round(value_usd - cost_usd, 2) if (value_usd is not None and shares > 0) else None
+                hip4_outcomes.append(
+                    {
+                        "encoding": enc,
+                        "outcome_id": outcome_id,
+                        "side_index": side_idx,
+                        "coin": f"#{enc}",
+                        "market": market,
+                        "side_label": side_label,
+                        "detail": detail,
+                        "shares": round(shares, 4),
+                        "hold_shares": round(bal["hold"], 4),
+                        "avg_cost_px": round_px(cost_usd / shares) if (shares > 0 and cost_usd > 0) else None,
+                        "cost_usd": round(cost_usd, 2),
+                        "mark_px": round_px(mark_px) if mark_px is not None else None,
+                        "value_usd": value_usd,
+                        "unrealized_pnl": upnl,
+                        "max_payout_usd": round(shares, 2),
+                        "resting_orders": hip4_orders_by_enc.get(enc, []),
+                    }
+                )
+
         open_risk_pct = (
             round((total_open_risk_usd / whole_account_usd) * 100.0, 2)
             if whole_account_usd > 0
@@ -252,6 +377,8 @@ class PerpDeskService:
             "open_positions": positions,
             "open_positions_count": len(positions),
             "resting_entries": resting_entries,
+            "hip4_outcomes": hip4_outcomes,
+            "hip4_total_value_usd": round(hip4_total_value_usd, 2),
             "total_open_risk_usd": round(total_open_risk_usd, 2),
             "total_open_risk_pct": open_risk_pct,
             "tilt": tilt,
