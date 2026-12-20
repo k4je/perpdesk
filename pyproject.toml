@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "perpdesk"
+version = "1.0.0"
+description = "Perp Desk — Self-hosted Hyperliquid control panel, TA/liquidity engine, trade journal, and Grok MCP server."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+perpdesk = "perpdesk.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["perpdesk*"]

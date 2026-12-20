@@ -1,0 +1,417 @@
+"""Unit and integration tests for Perp Desk (DB, analytics, fill rollup, MCP, security invariants)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from perpdesk.analytics import (
+    analyze_l2_book,
+    analyze_timeframe,
+    calculate_position_sizing,
+    rollup_closed_trades,
+)
+from perpdesk.config import Settings
+from perpdesk.db import DEFAULT_RULES, Database
+from perpdesk.server import PerpDeskHTTPServer
+from perpdesk.service import PerpDeskService
+
+
+class FakeHyperliquidClient:
+    """Deterministic fake HL client for unit/integration testing."""
+
+    def get_all_mids(self, dex: str = "") -> dict[str, float]:
+        return {"HYPE": 60.0, "BTC": 50000.0, "ZEC": 700.0}
+
+    def get_spot_state(self, address: str) -> dict[str, Any]:
+        return {
+            "balances": [
+                {"coin": "USDC", "total": "880.0"},
+                {"coin": "HYPE", "total": "2.0"},
+                {"coin": "MAX", "total": "9999.0"},
+            ]
+        }
+
+    def get_perp_state(self, address: str, dex: str = "") -> dict[str, Any]:
+        if dex:
+            return {"assetPositions": []}
+        return {
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "ZEC",
+                        "szi": "1.0",
+                        "entryPx": "650.0",
+                        "positionValue": "680.0",
+                        "unrealizedPnl": "30.0",
+                        "leverage": {"type": "cross", "value": 5},
+                    }
+                }
+            ]
+        }
+
+    def get_open_orders(self, address: str, dex: str = "") -> list[dict[str, Any]]:
+        if dex:
+            return []
+        return [
+            {
+                "coin": "ZEC",
+                "side": "A",
+                "reduceOnly": True,
+                "isTrigger": True,
+                "orderType": "Stop Market",
+                "triggerPx": "630.0",
+                "limitPx": "625.0",
+                "sz": "0",
+            }
+        ]
+
+    def get_meta_and_asset_ctxs(self, dex: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if dex:
+            return [], []
+        universe = [
+            {"name": "BTC", "szDecimals": 4, "maxLeverage": 40},
+            {"name": "ZEC", "szDecimals": 2, "maxLeverage": 10},
+        ]
+        ctxs = [
+            {
+                "markPx": "50000",
+                "midPx": "50000",
+                "oraclePx": "50000",
+                "prevDayPx": "49000",
+                "openInterest": "2000",
+                "funding": "0.0000125",
+                "dayNtlVlm": "500000000",
+            },
+            {
+                "markPx": "680",
+                "midPx": "680",
+                "oraclePx": "680",
+                "prevDayPx": "650",
+                "openInterest": "50000",
+                "funding": "0.00001",
+                "dayNtlVlm": "45000000",
+            },
+        ]
+        return universe, ctxs
+
+    def get_asset_context(self, coin: str) -> dict[str, Any] | None:
+        if coin.upper() == "ZEC":
+            return {
+                "coin": "ZEC",
+                "dex": "",
+                "mark_px": 680.0,
+                "mid_px": 680.0,
+                "oracle_px": 680.0,
+                "prev_day_px": 650.0,
+                "open_interest": 50000.0,
+                "oi_usd": 34000000.0,
+                "funding_hourly": 0.00001,
+                "funding_annual_pct": 8.76,
+                "day_ntl_vlm": 45000000.0,
+                "max_leverage": 10.0,
+                "sz_decimals": 2,
+            }
+        if coin.upper() == "BTC":
+            return {
+                "coin": "BTC",
+                "dex": "",
+                "mark_px": 50000.0,
+                "mid_px": 50000.0,
+                "oracle_px": 50000.0,
+                "prev_day_px": 49000.0,
+                "open_interest": 2000.0,
+                "oi_usd": 100000000.0,
+                "funding_hourly": 0.0000125,
+                "funding_annual_pct": 10.95,
+                "day_ntl_vlm": 500000000.0,
+                "max_leverage": 40.0,
+                "sz_decimals": 4,
+            }
+        return None
+
+    def get_candles(self, coin: str, interval: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+        base = 650.0 if coin.upper() == "ZEC" else 49000.0
+        step = 1.0 if coin.upper() == "ZEC" else 50.0
+        candles = []
+        for i in range(60):
+            c = base + i * step * 0.5
+            candles.append(
+                {
+                    "t": start_ms + i * 3600000,
+                    "T": start_ms + (i + 1) * 3600000,
+                    "o": c - step * 0.3,
+                    "h": c + step * 1.2,
+                    "l": c - step * 1.1,
+                    "c": c,
+                    "v": 1000.0,
+                }
+            )
+        return candles
+
+    def get_l2_book(self, coin: str, n_sig_figs: int | None = None) -> dict[str, Any]:
+        mid = 680.0 if coin.upper() == "ZEC" else 50000.0
+        return {
+            "levels": [
+                [
+                    {"px": str(mid - 0.1), "sz": "100"},
+                    {"px": str(mid - 2.0), "sz": "200"},
+                    {"px": str(mid - 5.0), "sz": "300"},
+                ],
+                [
+                    {"px": str(mid + 0.1), "sz": "100"},
+                    {"px": str(mid + 2.0), "sz": "180"},
+                    {"px": str(mid + 5.0), "sz": "250"},
+                ],
+            ]
+        }
+
+    def get_predicted_fundings(self) -> dict[str, dict[str, float]]:
+        return {"ZEC": {"HlPerp": 8.76, "BinPerp": 9.1}, "BTC": {"HlPerp": 10.95}}
+
+    def get_user_fills_by_time(self, address: str, start_time_ms: int, end_time_ms: int | None = None) -> list[dict[str, Any]]:
+        t0 = start_time_ms + 20 * 86400 * 1000
+        return [
+            {"coin": "ZEC", "side": "B", "sz": "1.0", "px": "650.0", "fee": "0.30", "closedPnl": "0", "time": t0, "tid": 1},
+            {"coin": "ZEC", "side": "A", "sz": "0.5", "px": "680.0", "fee": "0.15", "closedPnl": "15.0", "time": t0 + 3600000, "tid": 2},
+            {"coin": "ZEC", "side": "A", "sz": "0.5", "px": "700.0", "fee": "0.15", "closedPnl": "25.0", "time": t0 + 7200000, "tid": 3},
+            # Losing averaged-down trade + flip
+            {"coin": "BTC", "side": "B", "sz": "0.02", "px": "50000", "fee": "0.50", "closedPnl": "0", "time": t0 + 10000, "tid": 4},
+            {"coin": "BTC", "side": "B", "sz": "0.02", "px": "49500", "fee": "0.50", "closedPnl": "0", "time": t0 + 20000, "tid": 5},
+            {"coin": "BTC", "side": "A", "sz": "0.04", "px": "49000", "fee": "1.00", "closedPnl": "-30.0", "time": t0 + 30000, "tid": 6},
+        ]
+
+    def get_user_funding(self, address: str, start_time_ms: int) -> list[dict[str, Any]]:
+        t0 = start_time_ms + 20 * 86400 * 1000
+        return [
+            {"time": t0 + 3600000, "delta": {"type": "funding", "coin": "ZEC", "usdc": "-0.40"}},
+        ]
+
+    def get_delegator_summary(self, address: str) -> dict[str, Any]:
+        return {"delegated": "300000", "undelegated": "0"}
+
+
+class PerpDeskTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.td.name) / "perpdesk.db"
+        self.settings = Settings(
+            host="127.0.0.1",
+            port=0,
+            timezone_name="America/New_York",
+            data_dir=Path(self.td.name),
+            db_path=self.db_path,
+            backup_dir=Path(self.td.name) / "backups",
+            api_token="super-secret-test-token",
+            block_ui_on_funnel=True,
+            wallet_address="0x1111111111111111111111111111111111111111",
+            wallet_label="test-wallet",
+            scheduler_enabled=False,
+            oi_poll_minutes=15,
+            sync_poll_minutes=30,
+        )
+        self.db = Database(
+            self.db_path,
+            wallet_address=self.settings.wallet_address,
+            wallet_label=self.settings.wallet_label,
+        )
+        self.hl = FakeHyperliquidClient()
+        self.service = PerpDeskService(self.db, self.hl, self.settings)
+
+    def tearDown(self) -> None:
+        self.td.cleanup()
+
+    def test_seed_and_reordering_and_tokens(self) -> None:
+        accs = self.db.list_x_accounts()
+        self.assertEqual(len(accs), 3)
+        self.assertEqual(accs[0]["handle"], "example_momentum")
+        self.assertEqual(accs[0]["category"], "Market")
+
+        # Reorder puts example_macro first
+        ids = [a["id"] for a in accs]
+        reordered_ids = [ids[2], ids[0], ids[1]]
+        after = self.db.reorder_x_accounts(reordered_ids)
+        self.assertEqual(after[0]["handle"], "example_macro")
+        self.assertEqual(after[0]["rank"], 1)
+
+        # Add & move token tier
+        tok = self.db.upsert_token_tier({"coin": "xyz:tsla", "tier": "short_candidate", "notes": "Fade pops"})
+        self.assertEqual(tok["coin"], "xyz:TSLA")
+        self.assertEqual(tok["tier"], "short_candidate")
+
+    def test_l2_book_and_liquidity_gate(self) -> None:
+        good_book = self.hl.get_l2_book("ZEC")
+        res = analyze_l2_book(good_book, rules=DEFAULT_RULES)
+        self.assertTrue(res["available"])
+        self.assertEqual(res["gate_status"], "pass")
+        self.assertLess(res["spread_bps"], 5.0)
+
+        thin_book = {
+            "levels": [
+                [{"px": "100.0", "sz": "10"}],
+                [{"px": "100.5", "sz": "10"}],
+            ]
+        }
+        bad = analyze_l2_book(thin_book, rules=DEFAULT_RULES)
+        self.assertEqual(bad["gate_status"], "fail")
+
+    def test_scaled_tranche_sizing_keeps_exact_1r(self) -> None:
+        sizing = calculate_position_sizing(
+            account_value_usd=1000.0,
+            side="long",
+            entry_px=100.0,
+            stop_px=90.0,
+            tp1_px=115.0,
+            tp2_px=125.0,
+            add_px=95.0,
+            risk_pct=3.0,
+            max_leverage=20.0,
+            sz_decimals=2,
+            funding_hourly=0.00001,
+            atr_1h=3.0,
+            rules=DEFAULT_RULES,
+        )
+        # Single entry: $30 risk / $10 stop = 3.0 coins
+        self.assertAlmostEqual(sizing["recommended_size"], 3.0, places=2)
+        self.assertAlmostEqual(sizing["planned_risk_usd"], 30.0, places=2)
+        # Scaled 60/40 tranches: blended avg = 98, stop dist = 8 -> 3.75 coins total -> STILL ~$30 total risk!
+        sp = sizing["scaled_plan"]
+        self.assertIsNotNone(sp)
+        self.assertAlmostEqual(sp["combined_risk_usd"], 30.0, delta=0.5)
+        self.assertGreater(sp["combined_size"], sizing["recommended_size"])
+
+    def test_fill_rollup_and_scoreboard(self) -> None:
+        # Set journal_start_ts_ms to 0 for test fills
+        self.db.update_rules({"journal_start_ts_ms": 1})
+        res = self.service.sync_journal()
+        self.assertEqual(res["newly_added_count"], 2)
+
+        trades = self.db.list_trades()
+        zec = next(t for t in trades if t["coin"] == "ZEC")
+        btc = next(t for t in trades if t["coin"] == "BTC")
+
+        # ZEC: +15 + 25 - (0.30 + 0.15 + 0.15) = +39.40 ex funding; -0.40 funding -> +39.00 incl
+        self.assertAlmostEqual(zec["net_ex_funding"], 39.40, places=2)
+        self.assertAlmostEqual(zec["funding"], -0.40, places=2)
+        self.assertAlmostEqual(zec["net_incl_funding"], 39.00, places=2)
+        self.assertEqual(zec["averaged_into_loss"], 0)
+
+        # BTC averaged down into a loss
+        self.assertEqual(btc["averaged_into_loss"], 1)
+        self.assertEqual(btc["entry_fills_count"], 2)
+
+        # Credit ZEC to example_momentum + example_chartist and check scoreboard
+        self.service.tag_trade(
+            zec["id"],
+            {"credit": "example_momentum + example_chartist", "category": "Market", "execution_tag": "Followed Plan"},
+        )
+        sb = self.service.get_scoreboard()
+        mom = next(a for a in sb["accounts"] if a["handle"] == "example_momentum")
+        ch = next(a for a in sb["accounts"] if a["handle"] == "example_chartist")
+        self.assertAlmostEqual(mom["credited_pnl"], 39.00, places=2)
+        self.assertAlmostEqual(ch["credited_pnl"], 39.00, places=2)
+        self.assertEqual(mom["trades_credited"], 1)
+
+    def test_http_security_and_mcp_tools(self) -> None:
+        httpd = PerpDeskHTTPServer(("127.0.0.1", 0), self.service, self.settings)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # 1. Healthcheck is public
+            with urllib.request.urlopen(f"{base}/healthz") as r:
+                self.assertEqual(r.status, 200)
+
+            # 2. Private UI works on LAN
+            with urllib.request.urlopen(f"{base}/") as r:
+                self.assertEqual(r.status, 200)
+                self.assertIn("Perp Desk", r.read().decode("utf-8"))
+
+            # 3. Private UI & /ui/api/* return 403 on Tailscale Funnel
+            for blocked in ("/", "/ui/api/dashboard"):
+                req = urllib.request.Request(f"{base}{blocked}", headers={"Tailscale-Funnel-Request": "1"})
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req)
+                self.assertEqual(ctx.exception.code, 403)
+
+            # 4. /mcp and /api/* return 401 without Bearer token
+            req = urllib.request.Request(f"{base}/api/config")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # 5. Authenticated MCP tools/list & calculate_trade_ticket
+            def mcp_call(payload: dict[str, Any]) -> dict[str, Any]:
+                r = urllib.request.Request(
+                    f"{base}/mcp",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer super-secret-test-token",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(r) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            listed = mcp_call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            tool_names = [t["name"] for t in listed["result"]["tools"]]
+            self.assertIn("get_scan_config", tool_names)
+            self.assertIn("get_chart_and_liquidity", tool_names)
+            self.assertIn("calculate_trade_ticket", tool_names)
+
+            brief = mcp_call(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "get_chart_and_liquidity", "arguments": {"coin": "ZEC", "side": "long"}},
+                }
+            )
+            self.assertFalse(brief["result"]["isError"])
+            sc = brief["result"]["structuredContent"]
+            self.assertEqual(sc["coin"], "ZEC")
+            self.assertEqual(sc["liquidity_orderbook"]["gate_status"], "pass")
+
+            ticket = mcp_call(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "calculate_trade_ticket",
+                        "arguments": {
+                            "coin": "ZEC",
+                            "side": "long",
+                            "entry_px": 680.0,
+                            "add_px": 665.0,
+                            "stop_px": 650.0,
+                            "tp1_px": 725.0,
+                            "tp2_px": 760.0,
+                            "conviction": "high",
+                            "sources": ["example_momentum"],
+                            "category": "Market",
+                        },
+                    },
+                }
+            )
+            self.assertFalse(ticket["result"]["isError"])
+            tsc = ticket["result"]["structuredContent"]
+            # Whole account = 880 USDC + 2 * 60 HYPE = $1000 (MAX excluded!)
+            self.assertAlmostEqual(tsc["account_value_usd"], 1000.0, places=2)
+            self.assertIsNotNone(tsc["sizing"]["scaled_plan"])
+            self.assertIsNotNone(tsc["signal_id"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

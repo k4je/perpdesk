@@ -1,0 +1,1151 @@
+"""Zero-CDN, dark, mobile-friendly interactive Web UI for Perp Desk (LAN & Tailnet only)."""
+
+from __future__ import annotations
+
+
+def render_app_html() -> str:
+    return _APP_HTML
+
+
+_APP_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Perp Desk v1</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #121826;
+    --panel2: #171f31;
+    --border: #253049;
+    --text: #e6edf7;
+    --muted: #8b9bb8;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --red: #ef4444;
+    --amber: #f59e0b;
+    --purple: #a855f7;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  .wrap { max-width: 1320px; margin: 0 auto; padding: 14px 16px 60px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 12px 16px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.2px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+  }
+  .pill.green { color: #86efac; border-color: #166534; background: rgba(34,197,94,0.12); }
+  .pill.red { color: #fca5a5; border-color: #991b1b; background: rgba(239,68,68,0.12); }
+  .pill.amber { color: #fcd34d; border-color: #92400e; background: rgba(245,158,11,0.14); }
+  .pill.blue { color: #7dd3fc; border-color: #075985; background: rgba(56,189,248,0.12); }
+  .pill.purple { color: #d8b4fe; border-color: #6b21a8; background: rgba(168,85,247,0.14); }
+  .hdr-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .tabs {
+    display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px;
+  }
+  .tab {
+    padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel); color: var(--muted); cursor: pointer; font-weight: 600; font-size: 13px;
+  }
+  .tab.active { background: var(--accent); color: #06131f; border-color: var(--accent); }
+  .tab:hover:not(.active) { color: var(--text); border-color: #3a4a6e; }
+  .panel {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px; margin-bottom: 14px;
+  }
+  .panel h2 {
+    margin: 0 0 10px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px;
+  }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 11px 13px;
+  }
+  .kpi .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
+  .kpi .val { font-size: 20px; font-weight: 700; margin-top: 3px; }
+  .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .pos { color: var(--green); }
+  .neg { color: var(--red); }
+  .muted { color: var(--muted); }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  @media (max-width: 900px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
+  .tbl-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td {
+    text-align: left; padding: 8px 9px; border-bottom: 1px solid var(--border); vertical-align: middle;
+  }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; white-space: nowrap; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  button, .btn {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    padding: 6px 11px; border-radius: 7px; cursor: pointer; font-size: 12px; font-weight: 600;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #05131f; border-color: var(--accent); }
+  button.danger { border-color: #7f1d1d; color: #fca5a5; }
+  button.danger:hover { background: rgba(239,68,68,0.16); }
+  button.sm { padding: 3px 7px; font-size: 11px; }
+  input, select, textarea {
+    background: #0d1320; color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 7px 9px; font-size: 13px; font-family: inherit;
+  }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  .form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 130px; flex: 1; }
+  .field label { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; }
+  .rules-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+  .rule-card {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+  }
+  .rule-card h3 { margin: 0 0 10px; font-size: 13px; color: var(--accent); }
+  .chk-row { display: flex; align-items: center; gap: 8px; margin: 7px 0; cursor: pointer; }
+  .chk-row input[type="checkbox"] { width: 16px; height: 16px; }
+  .tier-col {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; padding: 12px; min-height: 220px;
+  }
+  .tier-col h3 { margin: 0 0 4px; font-size: 14px; }
+  .tier-desc { font-size: 11px; color: var(--muted); margin-bottom: 10px; }
+  .token-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 10px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .token-card .sym { font-weight: 700; font-size: 14px; }
+  .token-card .note { font-size: 11px; color: var(--muted); }
+  .hidden { display: none !important; }
+  .toast {
+    position: fixed; bottom: 18px; right: 18px; background: #0f172a; color: var(--text);
+    border: 1px solid var(--accent); padding: 10px 14px; border-radius: 8px;
+    font-size: 13px; font-weight: 600; z-index: 999; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  }
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.68); display: flex;
+    align-items: center; justify-content: center; padding: 16px; z-index: 900;
+  }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 11px;
+    padding: 18px; width: 100%; max-width: 540px; max-height: 90vh; overflow-y: auto;
+  }
+  .modal h3 { margin: 0 0 12px; }
+  .chart-out {
+    background: #090d15; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; margin-top: 10px; font-size: 12.5px;
+  }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>Perp Desk <span class="muted" style="font-weight:500">v1</span></h1>
+      <span id="hdr-wallet" class="pill blue">main-wallet</span>
+      <span id="hdr-status" class="pill green">Active</span>
+    </div>
+    <div class="hdr-right">
+      <span id="hdr-acct" class="pill">Acct: --</span>
+      <span id="hdr-risk" class="pill">Open Risk: --</span>
+      <button onclick="syncNow()" id="btn-sync">Sync HL Now</button>
+      <button onclick="loadDashboard(true)">Refresh</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="journal" onclick="switchTab('journal')">Journal &amp; Scoreboard</button>
+    <button class="tab" data-tab="signals" onclick="switchTab('signals')">Signals &amp; Live TA</button>
+    <button class="tab" data-tab="accounts" onclick="switchTab('accounts')">X Accounts &amp; Wallets</button>
+    <button class="tab" data-tab="tokens" onclick="switchTab('tokens')">Token Tier List</button>
+    <button class="tab" data-tab="rules" onclick="switchTab('rules')">Rules &amp; Risk</button>
+  </nav>
+
+  <!-- TAB 1: JOURNAL & SCOREBOARD -->
+  <section id="tab-journal">
+    <div class="kpi-grid" id="kpi-strip"></div>
+
+    <div class="panel">
+      <h2>
+        <span>Live Open Positions &amp; Resting Orders</span>
+        <span id="open-meta" class="muted" style="font-size:12px"></span>
+      </h2>
+      <div class="tbl-wrap" id="open-positions-box">Loading...</div>
+    </div>
+
+    <div class="panel">
+      <h2>
+        <span>X Account Scoreboard (Graded on Trades Taken)</span>
+        <div style="display:flex;gap:6px">
+          <button class="sm" id="btn-sort-rank" onclick="setAccountSort('rank')">Sort: Priority Rank</button>
+          <button class="sm" id="btn-sort-pnl" onclick="setAccountSort('pnl')">Sort: Credited P&amp;L</button>
+        </div>
+      </h2>
+      <div class="tbl-wrap" id="account-scoreboard-box"></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <h2><span>P&amp;L by Coin</span></h2>
+        <div class="tbl-wrap" id="coin-pnl-box"></div>
+      </div>
+      <div class="panel">
+        <h2><span>P&amp;L by Execution Tag</span></h2>
+        <div class="tbl-wrap" id="tag-pnl-box"></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>
+        <span>Closed Trades (Perp Desk v1)</span>
+        <span class="muted" style="font-size:12px">Auto-synced from Hyperliquid · Click Edit to assign Credit / Tag / Takeaway</span>
+      </h2>
+      <div class="tbl-wrap" id="trades-table-box"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: SIGNALS & LIVE TA -->
+  <section id="tab-signals" class="hidden">
+    <div class="panel">
+      <h2><span>Live Hyperliquid Chart &amp; L2 Order Book Scanner</span></h2>
+      <div class="form-row">
+        <div class="field" style="max-width:200px">
+          <label>Coin (main, xyz:, io:)</label>
+          <input id="scan-coin" placeholder="BTC, ZEC, xyz:NVDA" value="BTC">
+        </div>
+        <div class="field" style="max-width:140px">
+          <label>Side Bias</label>
+          <select id="scan-side">
+            <option value="">Any</option>
+            <option value="long">Long</option>
+            <option value="short">Short</option>
+          </select>
+        </div>
+        <button class="primary" onclick="runLiveChartScan()">Analyze Chart &amp; Book</button>
+      </div>
+      <div id="live-chart-result" class="chart-out hidden"></div>
+    </div>
+
+    <div class="panel">
+      <h2><span>Surfaced Signals</span></h2>
+      <div class="tbl-wrap" id="signals-box"></div>
+    </div>
+
+    <div class="panel">
+      <h2>
+        <span>Tracked Wallet Events (Native Pi Poller)</span>
+        <button class="sm" onclick="pollWalletsNow()">Poll Wallets Now</button>
+      </h2>
+      <div class="tbl-wrap" id="wallet-events-box"></div>
+    </div>
+  </section>
+
+  <!-- TAB 3: X ACCOUNTS & WALLETS -->
+  <section id="tab-accounts" class="hidden">
+    <div class="panel">
+      <h2><span>Favorite X Accounts (Reorder · Categorize · Edit)</span></h2>
+      <div class="tbl-wrap" id="x-accounts-box"></div>
+      <h3 style="margin:14px 0 8px;font-size:13px;color:var(--accent)">+ Add X Account</h3>
+      <div class="form-row">
+        <div class="field"><label>Handle</label><input id="new-x-handle" placeholder="handle (no @)"></div>
+        <div class="field"><label>Display Name</label><input id="new-x-name" placeholder="Name"></div>
+        <div class="field"><label>Category</label>
+          <select id="new-x-cat">
+            <option value="Market">Market</option>
+            <option value="Technical Setups" selected>Technical Setups</option>
+            <option value="Macro Analysis">Macro Analysis</option>
+          </select>
+        </div>
+        <div class="field"><label>Feed</label>
+          <select id="new-x-feed">
+            <option value="public">Public X</option>
+            <option value="protected">Protected</option>
+          </select>
+        </div>
+        <div class="field" style="flex:2"><label>Notes</label><input id="new-x-notes" placeholder="Why you follow / style"></div>
+        <button class="primary" onclick="addXAccount()">Add Account</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2><span>Tracked Hyperliquid Wallets</span></h2>
+      <div class="tbl-wrap" id="wallets-box"></div>
+      <h3 style="margin:14px 0 8px;font-size:13px;color:var(--accent)">+ Add Tracked Wallet</h3>
+      <div class="form-row">
+        <div class="field"><label>Label</label><input id="new-w-label" placeholder="e.g. Trader XYZ"></div>
+        <div class="field" style="flex:2"><label>Address (0x...)</label><input id="new-w-addr" placeholder="0x..."></div>
+        <div class="field"><label>Linked X Handle</label><input id="new-w-handle" placeholder="optional"></div>
+        <div class="field"><label>Kind</label>
+          <select id="new-w-kind"><option value="perp">Perp</option><option value="stake">Stake</option></select>
+        </div>
+        <div class="field"><label>Confirmed?</label>
+          <select id="new-w-conf"><option value="1">Confirmed</option><option value="0" selected>Unconfirmed</option></select>
+        </div>
+        <button class="primary" onclick="addWallet()">Add Wallet</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: TOKEN TIER LIST -->
+  <section id="tab-tokens" class="hidden">
+    <div class="panel">
+      <h2><span>Add or Update Token Tier</span></h2>
+      <div class="form-row">
+        <div class="field" style="max-width:180px"><label>Ticker (e.g. BTC, xyz:NVDA)</label><input id="new-tok-coin" placeholder="SOL or xyz:MU"></div>
+        <div class="field" style="max-width:220px"><label>Tier</label>
+          <select id="new-tok-tier">
+            <option value="favorite">Top Favorites (Long Bias)</option>
+            <option value="neutral">Neutral</option>
+            <option value="short_candidate">Least Favorite (Short Candidate)</option>
+          </select>
+        </div>
+        <div class="field" style="flex:2"><label>Notes</label><input id="new-tok-notes" placeholder="Optional trading notes"></div>
+        <button class="primary" onclick="addToken()">Save Token</button>
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <div class="tier-col">
+        <h3 style="color:var(--green)">Top Favorites (Long Bias)</h3>
+        <div class="tier-desc">Tokens you love trading &amp; are comfortable sizing larger on longs.</div>
+        <div id="tier-favorite"></div>
+      </div>
+      <div class="tier-col">
+        <h3 style="color:var(--accent)">Neutral / Opportunistic</h3>
+        <div class="tier-desc">Standard sizing either direction when setups align.</div>
+        <div id="tier-neutral"></div>
+      </div>
+      <div class="tier-col">
+        <h3 style="color:var(--red)">Least Favorite (Short Candidates)</h3>
+        <div class="tier-desc">Preferred short candidates on pops — never blocks trading.</div>
+        <div id="tier-short_candidate"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: RULES & RISK -->
+  <section id="tab-rules" class="hidden">
+    <div class="panel">
+      <h2>
+        <span>Live Rules &amp; Risk Controls (Read by Grok on Every Scan)</span>
+        <button class="primary" onclick="saveRules()">Save All Rules</button>
+      </h2>
+      <div class="rules-grid" id="rules-form"></div>
+    </div>
+  </section>
+</div>
+
+<!-- EDIT TRADE MODAL -->
+<div id="trade-modal" class="modal-bg hidden" onclick="if(event.target===this)closeModal('trade-modal')">
+  <div class="modal">
+    <h3>Edit Closed Trade <span id="tm-title" class="muted"></span></h3>
+    <input type="hidden" id="tm-id">
+    <div class="form-row">
+      <div class="field">
+        <label>Credit (X handle or multi: a + b, or Self)</label>
+        <input id="tm-credit" list="credit-datalist">
+        <datalist id="credit-datalist"></datalist>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="field">
+        <label>Category</label>
+        <select id="tm-cat">
+          <option value="">(None)</option>
+          <option value="Market">Market</option>
+          <option value="Technical Setups">Technical Setups</option>
+          <option value="Macro Analysis">Macro Analysis</option>
+          <option value="Self">Self</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Execution Tag</label>
+        <select id="tm-tag"></select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="field">
+        <label>Why / Takeaway</label>
+        <textarea id="tm-why" rows="4" placeholder="What happened &amp; key lesson..."></textarea>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+      <button onclick="closeModal('trade-modal')">Cancel</button>
+      <button class="primary" onclick="saveTradeEdit()">Save Trade</button>
+    </div>
+  </div>
+</div>
+
+<!-- EDIT X ACCOUNT MODAL -->
+<div id="acc-modal" class="modal-bg hidden" onclick="if(event.target===this)closeModal('acc-modal')">
+  <div class="modal">
+    <h3>Edit X Account</h3>
+    <input type="hidden" id="am-id">
+    <div class="form-row">
+      <div class="field"><label>Handle</label><input id="am-handle"></div>
+      <div class="field"><label>Display Name</label><input id="am-name"></div>
+    </div>
+    <div class="form-row">
+      <div class="field"><label>Category</label>
+        <select id="am-cat">
+          <option value="Market">Market</option>
+          <option value="Technical Setups">Technical Setups</option>
+          <option value="Macro Analysis">Macro Analysis</option>
+        </select>
+      </div>
+      <div class="field"><label>Feed Type</label>
+        <select id="am-feed"><option value="public">Public X</option><option value="protected">Protected</option></select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="field"><label>Specialties</label><input id="am-spec"></div>
+    </div>
+    <div class="form-row">
+      <div class="field"><label>Feed / Privacy Notes</label><input id="am-fnotes"></div>
+    </div>
+    <div class="form-row">
+      <div class="field"><label>Trading Notes</label><textarea id="am-notes" rows="3"></textarea></div>
+    </div>
+    <label class="chk-row"><input type="checkbox" id="am-active"> Active in Grok Scans</label>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+      <button onclick="closeModal('acc-modal')">Cancel</button>
+      <button class="primary" onclick="saveAccountEdit()">Save Account</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+let STATE = null;
+let ACCOUNT_SORT = 'rank';
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+function fmtUsd(v, signed=false) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return '--';
+  const n = Number(v);
+  const abs = Math.abs(n).toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2});
+  if (signed) return (n > 0 ? '+$' : n < 0 ? '-$' : '$') + abs;
+  return (n < 0 ? '-$' : '$') + abs;
+}
+function pnlCls(v) {
+  const n = Number(v || 0);
+  return n > 0 ? 'pos' : n < 0 ? 'neg' : 'muted';
+}
+function catBadge(c) {
+  if (c === 'Market') return '<span class="pill blue">Market</span>';
+  if (c === 'Technical Setups') return '<span class="pill purple">Technical Setups</span>';
+  if (c === 'Macro Analysis') return '<span class="pill amber">Macro Analysis</span>';
+  return c ? `<span class="pill">${esc(c)}</span>` : '<span class="muted">--</span>';
+}
+function tierBadge(t) {
+  if (t === 'favorite') return '<span class="pill green">Favorite</span>';
+  if (t === 'short_candidate') return '<span class="pill red">Short Cand</span>';
+  if (t === 'neutral') return '<span class="pill">Neutral</span>';
+  return '<span class="muted">--</span>';
+}
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(window._toastT);
+  window._toastT = setTimeout(() => el.classList.add('hidden'), 2800);
+}
+async function api(path, opts={}) {
+  const r = await fetch('/ui/api' + path, {
+    headers: {'Content-Type': 'application/json'},
+    ...opts,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.message || ('HTTP ' + r.status));
+  return data;
+}
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  ['journal','signals','accounts','tokens','rules'].forEach(t => {
+    document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
+  });
+}
+function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
+
+async function loadDashboard(refreshLive=true) {
+  try {
+    STATE = await api('/dashboard?live=' + (refreshLive ? '1' : '0'));
+    renderAll();
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+function renderAll() {
+  if (!STATE) return;
+  renderHeader();
+  renderJournal();
+  renderSignals();
+  renderAccountsAndWallets();
+  renderTokens();
+  renderRules();
+}
+
+function renderHeader() {
+  const lb = STATE.live_book;
+  const rules = STATE.rules;
+  document.getElementById('hdr-wallet').textContent = STATE.wallet.label || 'main-wallet';
+  const st = document.getElementById('hdr-status');
+  if (rules.manual_pause || (lb && lb.tilt && lb.tilt.halted)) {
+    st.textContent = 'Paused'; st.className = 'pill red';
+  } else if (lb && lb.tilt && lb.tilt.warning_active) {
+    st.textContent = 'Tilt Caution'; st.className = 'pill amber';
+  } else {
+    st.textContent = 'Active'; st.className = 'pill green';
+  }
+  document.getElementById('hdr-acct').textContent = lb ? ('Acct: ' + fmtUsd(lb.whole_account_usd)) : 'Acct: --';
+  document.getElementById('hdr-risk').textContent = lb
+    ? `Open Risk: ${lb.total_open_risk_pct}% (${lb.open_positions_count}/${rules.max_open_positions})`
+    : 'Open Risk: --';
+}
+
+function setAccountSort(mode) {
+  ACCOUNT_SORT = mode;
+  renderJournal();
+}
+
+function renderJournal() {
+  const sb = STATE.scoreboard;
+  const tot = sb.totals;
+  const lb = STATE.live_book;
+  document.getElementById('kpi-strip').innerHTML = `
+    <div class="kpi"><div class="lbl">Whole Account</div><div class="val">${lb ? fmtUsd(lb.whole_account_usd) : '--'}</div><div class="sub">${lb ? `USDC ${fmtUsd(lb.spot_usdc)} · HYPE ${lb.spot_hype}` : (STATE.live_error || 'Live offline')}</div></div>
+    <div class="kpi"><div class="lbl">Closed Trades (v1)</div><div class="val">${tot.closed_trades}</div><div class="sub">${tot.wins}W / ${tot.losses}L (${tot.win_rate_pct}%)</div></div>
+    <div class="kpi"><div class="lbl">Net P&amp;L (ex-Fund)</div><div class="val ${pnlCls(tot.net_ex_funding)}">${fmtUsd(tot.net_ex_funding, true)}</div><div class="sub">Funding: ${fmtUsd(tot.funding, true)}</div></div>
+    <div class="kpi"><div class="lbl">Net P&amp;L (incl-Fund)</div><div class="val ${pnlCls(tot.net_incl_funding)}">${fmtUsd(tot.net_incl_funding, true)}</div><div class="sub">Best: ${esc(tot.biggest_win || '--')}</div></div>
+    <div class="kpi"><div class="lbl">Open Exposure</div><div class="val">${lb ? lb.open_positions_count + ' pos' : '--'}</div><div class="sub">${lb ? `Risk ${fmtUsd(lb.total_open_risk_usd)} (${lb.total_open_risk_pct}%)` : '--'}</div></div>
+  `;
+
+  // Open positions
+  const ob = document.getElementById('open-positions-box');
+  if (!lb) {
+    ob.innerHTML = `<div class="muted">Live book unavailable: ${esc(STATE.live_error || 'offline')}</div>`;
+  } else if (!lb.open_positions.length && !lb.resting_entries.length) {
+    ob.innerHTML = '<div class="muted">No open perp positions or resting entry orders on Hyperliquid.</div>';
+  } else {
+    let html = '';
+    if (lb.open_positions.length) {
+      html += `<table><thead><tr><th>Coin</th><th>Side</th><th class="num">Size</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">uPnL</th><th class="num">Stop</th><th class="num">TP</th><th class="num">Risk $</th><th class="num">Fund/d</th></tr></thead><tbody>`;
+      for (const p of lb.open_positions) {
+        html += `<tr>
+          <td><strong>${esc(p.coin)}</strong></td>
+          <td><span class="pill ${p.side==='Long'?'green':'red'}">${esc(p.side)}</span></td>
+          <td class="num">${p.size}</td>
+          <td class="num">${p.entry_px}</td>
+          <td class="num">${p.mark_px}</td>
+          <td class="num ${pnlCls(p.unrealized_pnl)}">${fmtUsd(p.unrealized_pnl, true)}</td>
+          <td class="num">${p.stop_px ?? '<span class="neg">None</span>'}</td>
+          <td class="num">${p.tp_px ?? '--'}</td>
+          <td class="num">${p.risk_to_stop_usd !== null ? fmtUsd(p.risk_to_stop_usd) : '--'}</td>
+          <td class="num ${pnlCls(p.daily_funding_usd)}">${fmtUsd(p.daily_funding_usd, true)}</td>
+        </tr>`;
+      }
+      html += '</tbody></table>';
+    }
+    if (lb.resting_entries.length) {
+      html += `<div style="margin-top:8px;font-size:12px" class="muted"><strong>Resting Entries:</strong> ` +
+        lb.resting_entries.map(r => `${esc(r.coin)} ${esc(r.side)} ${r.size} @ ${r.limit_px}`).join(' · ') + '</div>';
+    }
+    ob.innerHTML = html;
+  }
+
+  // X Account Scoreboard
+  const accs = [...sb.accounts];
+  if (ACCOUNT_SORT === 'pnl') accs.sort((a,b) => b.credited_pnl - a.credited_pnl || a.rank - b.rank);
+  else accs.sort((a,b) => a.rank - b.rank);
+  let aHtml = `<table><thead><tr><th>#</th><th>Handle</th><th>Name</th><th>Category</th><th class="num">Trades</th><th class="num">Win%</th><th class="num">Credited P&amp;L</th><th>Notes</th></tr></thead><tbody>`;
+  for (const a of accs) {
+    aHtml += `<tr style="${a.active?'':'opacity:0.45'}">
+      <td class="num">${a.rank}</td>
+      <td class="mono">${esc(a.handle)}</td>
+      <td><strong>${esc(a.display_name)}</strong></td>
+      <td>${catBadge(a.category)}</td>
+      <td class="num">${a.trades_credited}</td>
+      <td class="num">${a.trades_credited ? a.win_rate + '%' : '--'}</td>
+      <td class="num ${pnlCls(a.credited_pnl)}"><strong>${fmtUsd(a.credited_pnl, true)}</strong></td>
+      <td class="muted" style="font-size:12px">${esc(a.notes)}</td>
+    </tr>`;
+  }
+  for (const ex of (sb.other_credits || [])) {
+    aHtml += `<tr>
+      <td class="num">--</td>
+      <td class="mono">${esc(ex.credit)}</td>
+      <td><em>Other</em></td>
+      <td>--</td>
+      <td class="num">${ex.trades_credited}</td>
+      <td class="num">${ex.win_rate}%</td>
+      <td class="num ${pnlCls(ex.credited_pnl)}"><strong>${fmtUsd(ex.credited_pnl, true)}</strong></td>
+      <td class="muted">Self / Unassigned</td>
+    </tr>`;
+  }
+  aHtml += '</tbody></table>';
+  document.getElementById('account-scoreboard-box').innerHTML = aHtml;
+
+  // Coin P&L
+  const cb = document.getElementById('coin-pnl-box');
+  if (!sb.pnl_by_coin.length) {
+    cb.innerHTML = '<div class="muted">No closed trades logged under Perp Desk v1 yet.</div>';
+  } else {
+    cb.innerHTML = `<table><thead><tr><th>Coin</th><th>Tier</th><th class="num">Trades</th><th class="num">Win%</th><th class="num">Net incl. Fund</th></tr></thead><tbody>` +
+      sb.pnl_by_coin.map(c => `<tr>
+        <td><strong>${esc(c.coin)}</strong></td>
+        <td>${tierBadge(c.tier)}</td>
+        <td class="num">${c.trades}</td>
+        <td class="num">${c.win_rate}%</td>
+        <td class="num ${pnlCls(c.net_incl_funding)}"><strong>${fmtUsd(c.net_incl_funding, true)}</strong></td>
+      </tr>`).join('') + '</tbody></table>';
+  }
+
+  // Execution tag P&L
+  const tb = document.getElementById('tag-pnl-box');
+  if (!sb.pnl_by_tag.length) {
+    tb.innerHTML = '<div class="muted">Tag closed trades to see how execution impacts P&amp;L.</div>';
+  } else {
+    tb.innerHTML = `<table><thead><tr><th>Execution Tag</th><th class="num">Trades</th><th class="num">Net incl. Fund</th></tr></thead><tbody>` +
+      sb.pnl_by_tag.map(g => `<tr>
+        <td><strong>${esc(g.tag)}</strong></td>
+        <td class="num">${g.trades}</td>
+        <td class="num ${pnlCls(g.net_incl_funding)}"><strong>${fmtUsd(g.net_incl_funding, true)}</strong></td>
+      </tr>`).join('') + '</tbody></table>';
+  }
+
+  // Closed trades table
+  const trBox = document.getElementById('trades-table-box');
+  if (!sb.trades.length) {
+    trBox.innerHTML = '<div class="muted">Fresh start under Perp Desk v1 — closed trades on your configured Hyperliquid wallet from now onward will auto-sync here.</div>';
+  } else {
+    trBox.innerHTML = `<table><thead><tr>
+      <th>#</th><th>Coin</th><th>Dir</th><th>Start → End (ET)</th><th class="num">Entry / Exit</th>
+      <th class="num">Max Sz</th><th class="num">Hold</th><th class="num">Net ex-F</th><th class="num">Fund</th>
+      <th class="num">Net incl-F</th><th>Credit</th><th>Tag</th><th>Why / Takeaway</th><th></th>
+    </tr></thead><tbody>` + sb.trades.map((t, idx) => `<tr>
+      <td class="num">${sb.trades.length - idx}</td>
+      <td><strong>${esc(t.coin)}</strong>${t.averaged_into_loss ? ' <span class="pill amber" title="Multiple entries averaged into a losing trade">AvgDn</span>' : ''}</td>
+      <td><span class="pill ${t.direction==='Long'?'green':'red'}">${esc(t.direction)}</span></td>
+      <td style="font-size:12px;white-space:nowrap">${esc(t.start_et)} → ${esc(t.end_et)}</td>
+      <td class="num">${t.entry_avg} / ${t.exit_avg}</td>
+      <td class="num">${t.max_size}</td>
+      <td class="num">${t.hold_hours}h</td>
+      <td class="num ${pnlCls(t.net_ex_funding)}">${fmtUsd(t.net_ex_funding, true)}</td>
+      <td class="num ${pnlCls(t.funding)}">${fmtUsd(t.funding, true)}</td>
+      <td class="num ${pnlCls(t.net_incl_funding)}"><strong>${fmtUsd(t.net_incl_funding, true)}</strong></td>
+      <td><strong>${esc(t.credit)}</strong></td>
+      <td>${t.execution_tag ? `<span class="pill">${esc(t.execution_tag)}</span>` : '<span class="muted">--</span>'}</td>
+      <td style="font-size:12px;max-width:260px">${esc(t.why_takeaway)}</td>
+      <td><button class="sm" onclick="openTradeModal(${t.id})">Edit</button></td>
+    </tr>`).join('') + '</tbody></table>';
+  }
+}
+
+function renderSignals() {
+  const sBox = document.getElementById('signals-box');
+  if (!STATE.signals.length) {
+    sBox.innerHTML = '<div class="muted">No signals logged yet. When Grok evaluates ideas via Perp Desk MCP, they appear here.</div>';
+  } else {
+    sBox.innerHTML = `<table><thead><tr><th>Time (UTC)</th><th>Coin</th><th>Side</th><th>Sources</th><th>Cat</th><th class="num">Entry / Add</th><th class="num">SL / TP1 / TP2</th><th>Liq</th><th>Status</th><th>TA / Thesis</th></tr></thead><tbody>` +
+      STATE.signals.map(s => `<tr>
+        <td style="font-size:11px;white-space:nowrap">${esc(s.created_at.replace('T',' ').slice(0,16))}</td>
+        <td><strong>${esc(s.coin)}</strong></td>
+        <td><span class="pill ${s.side==='long'?'green':'red'}">${esc(s.side)}</span></td>
+        <td>${esc((s.sources||[]).join(' + ') || '--')}</td>
+        <td>${catBadge(s.category)}</td>
+        <td class="num">${s.entry_px ?? '--'}${s.add_px ? ' / ' + s.add_px : ''}</td>
+        <td class="num">${s.stop_px ?? '--'} / ${s.tp1_px ?? '--'} / ${s.tp2_px ?? '--'}</td>
+        <td>${s.liquidity && s.liquidity.gate_status ? `<span class="pill ${s.liquidity.gate_status==='pass'?'green':s.liquidity.gate_status==='fail'?'red':'amber'}">${esc(s.liquidity.gate_status)}</span>` : '--'}</td>
+        <td>
+          <select style="padding:3px 5px;font-size:11px" onchange="setSignalStatus(${s.id}, this.value)">
+            ${['surfaced','taken','passed','expired'].map(st => `<option value="${st}" ${s.status===st?'selected':''}>${st}</option>`).join('')}
+          </select>
+        </td>
+        <td style="font-size:12px;max-width:280px">${esc(s.ta_summary || s.thesis)}</td>
+      </tr>`).join('') + '</tbody></table>';
+  }
+
+  const wBox = document.getElementById('wallet-events-box');
+  if (!STATE.wallet_events.length) {
+    wBox.innerHTML = '<div class="muted">No tracked wallet deltas detected yet (first poll sets baseline).</div>';
+  } else {
+    wBox.innerHTML = `<table><thead><tr><th>Time</th><th>Wallet</th><th>Event</th><th>Coin</th><th>Side</th><th>Details</th></tr></thead><tbody>` +
+      STATE.wallet_events.map(e => `<tr>
+        <td style="font-size:11px;white-space:nowrap">${esc(e.created_at.replace('T',' ').slice(0,16))}</td>
+        <td><strong>${esc(e.wallet_label)}</strong>${e.confirmed ? ' <span class="pill green">Confirmed</span>' : ' <span class="pill">Unconf</span>'}</td>
+        <td><span class="pill blue">${esc(e.event_type)}</span></td>
+        <td><strong>${esc(e.coin)}</strong></td>
+        <td>${esc(e.side)}</td>
+        <td class="mono" style="font-size:11px">${esc(JSON.stringify(e.details))}</td>
+      </tr>`).join('') + '</tbody></table>';
+  }
+}
+
+function renderAccountsAndWallets() {
+  const accs = STATE.x_accounts;
+  let html = `<table><thead><tr><th>Rank</th><th>Move</th><th>Handle</th><th>Name</th><th>Category</th><th>Feed</th><th>Active</th><th>Notes</th><th></th></tr></thead><tbody>`;
+  accs.forEach((a, i) => {
+    html += `<tr style="${a.active?'':'opacity:0.45'}">
+      <td class="num"><strong>${a.rank}</strong></td>
+      <td style="white-space:nowrap">
+        <button class="sm" onclick="moveAccount(${i}, -1)" ${i===0?'disabled':''}>↑</button>
+        <button class="sm" onclick="moveAccount(${i}, 1)" ${i===accs.length-1?'disabled':''}>↓</button>
+      </td>
+      <td class="mono">${esc(a.handle)}</td>
+      <td><strong>${esc(a.display_name)}</strong></td>
+      <td>
+        <select style="padding:4px 6px;font-size:12px" onchange="quickUpdateAccount(${a.id}, {category:this.value})">
+          ${STATE.categories.map(c => `<option value="${esc(c)}" ${a.category===c?'selected':''}>${esc(c)}</option>`).join('')}
+        </select>
+      </td>
+      <td><span class="pill ${a.feed_type==='protected'?'amber':''}">${esc(a.feed_type)}</span></td>
+      <td><input type="checkbox" ${a.active?'checked':''} onchange="quickUpdateAccount(${a.id}, {active:this.checked})"></td>
+      <td style="font-size:12px;max-width:260px" class="muted">${esc(a.notes)}</td>
+      <td style="white-space:nowrap">
+        <button class="sm" onclick="openAccountModal(${a.id})">Edit</button>
+        <button class="sm danger" onclick="deleteAccount(${a.id}, '${esc(a.handle)}')">Del</button>
+      </td>
+    </tr>`;
+  });
+  html += '</tbody></table>';
+  document.getElementById('x-accounts-box').innerHTML = html;
+
+  // Wallets
+  const ws = STATE.tracked_wallets;
+  document.getElementById('wallets-box').innerHTML = `<table><thead><tr><th>Label</th><th>Address</th><th>Linked X</th><th>Kind</th><th>Status</th><th>Active</th><th></th></tr></thead><tbody>` +
+    ws.map(w => `<tr style="${w.active?'':'opacity:0.45'}">
+      <td><strong>${esc(w.label)}</strong><div class="muted" style="font-size:11px">${esc(w.notes)}</div></td>
+      <td class="mono" style="font-size:11px">${esc(w.address)}</td>
+      <td>${esc(w.linked_handle || '--')}</td>
+      <td><span class="pill">${esc(w.wallet_kind)}</span></td>
+      <td>${w.confirmed ? '<span class="pill green">Confirmed</span>' : '<span class="pill amber">Unconfirmed</span>'}</td>
+      <td><input type="checkbox" ${w.active?'checked':''} onchange="toggleWallet(${w.id}, this.checked)"></td>
+      <td><button class="sm danger" onclick="deleteWallet(${w.id}, '${esc(w.label)}')">Del</button></td>
+    </tr>`).join('') + '</tbody></table>';
+}
+
+function renderTokens() {
+  const buckets = {favorite: [], neutral: [], short_candidate: []};
+  for (const t of STATE.token_tiers) {
+    (buckets[t.tier] || buckets.neutral).push(t);
+  }
+  for (const [tier, list] of Object.entries(buckets)) {
+    const el = document.getElementById('tier-' + tier);
+    if (!list.length) {
+      el.innerHTML = '<div class="muted" style="font-size:12px">No tokens in this tier.</div>';
+      continue;
+    }
+    el.innerHTML = list.map(t => `<div class="token-card">
+      <div>
+        <div class="sym">${esc(t.coin)}</div>
+        <div class="note">${esc(t.notes || '')}</div>
+      </div>
+      <div style="display:flex;gap:4px">
+        ${tier!=='favorite' ? `<button class="sm" title="Move to Favorites" onclick="moveToken(${t.id}, '${esc(t.coin)}', 'favorite', '${esc(t.notes)}')">Fav</button>` : ''}
+        ${tier!=='neutral' ? `<button class="sm" title="Move to Neutral" onclick="moveToken(${t.id}, '${esc(t.coin)}', 'neutral', '${esc(t.notes)}')">Neut</button>` : ''}
+        ${tier!=='short_candidate' ? `<button class="sm" title="Move to Short Candidates" onclick="moveToken(${t.id}, '${esc(t.coin)}', 'short_candidate', '${esc(t.notes)}')">Short</button>` : ''}
+        <button class="sm danger" onclick="deleteToken(${t.id})">×</button>
+      </div>
+    </div>`).join('');
+  }
+}
+
+function renderRules() {
+  const r = STATE.rules;
+  const w = STATE.wallet || {label:'main-wallet', address:'', dexes:['','xyz','io']};
+  document.getElementById('rules-form').innerHTML = `
+    <div class="rule-card">
+      <h3>Hyperliquid Account (Read-Only)</h3>
+      <div class="field"><label>Wallet Label</label><input id="w-label" value="${esc(w.label || '')}" placeholder="my-wallet"></div>
+      <div class="field" style="margin-top:8px"><label>Wallet Address (0x...)</label><input id="w-addr" value="${esc(w.address || '')}" placeholder="0x..."></div>
+      <div class="muted" style="font-size:11px;margin-top:8px">Read-only Hyperliquid Info API only. Perp Desk never stores private keys or places orders.</div>
+      <button style="margin-top:10px" onclick="saveWalletSettings()">Save Wallet</button>
+    </div>
+
+    <div class="rule-card">
+      <h3>Position Sizing (% of Account)</h3>
+      <div class="field"><label>Standard Risk %</label><input type="number" step="0.25" id="r-std-risk" value="${r.standard_risk_pct}"></div>
+      <div class="field" style="margin-top:8px"><label>High-Conviction Risk %</label><input type="number" step="0.25" id="r-hi-risk" value="${r.high_conviction_risk_pct}"></div>
+      <div class="field" style="margin-top:8px"><label>Hard Max Risk %</label><input type="number" step="0.25" id="r-max-risk" value="${r.max_risk_pct}"></div>
+      <div class="field" style="margin-top:8px"><label>Max Open Positions</label><input type="number" step="1" id="r-max-pos" value="${r.max_open_positions}"></div>
+      <div class="field" style="margin-top:8px"><label>Max Total Open Risk %</label><input type="number" step="0.5" id="r-max-open-risk" value="${r.max_open_risk_pct}"></div>
+    </div>
+
+    <div class="rule-card">
+      <h3>Scaled Averaging (High-Conviction)</h3>
+      <label class="chk-row"><input type="checkbox" id="r-scale-avg" ${r.allow_scaled_averaging?'checked':''}> Allow Starter + Add-Lower Tranches (within 1R)</label>
+      <div class="field" style="margin-top:8px"><label>Starter Tranche %</label><input type="number" step="5" id="r-t1-pct" value="${r.starter_tranche_pct}"></div>
+      <div class="field" style="margin-top:8px"><label>Add-Lower Tranche %</label><input type="number" step="5" id="r-t2-pct" value="${r.add_tranche_pct}"></div>
+      <div class="field" style="margin-top:8px"><label>Min Stop Distance (× 1h ATR)</label><input type="number" step="0.1" id="r-min-atr" value="${r.min_stop_atr_mult}"></div>
+    </div>
+
+    <div class="rule-card">
+      <h3>Targets &amp; Funding</h3>
+      <label class="chk-row"><input type="checkbox" id="r-anchor-tp" ${r.anchor_tp_to_chart_levels?'checked':''}> Anchor TP1/TP2 to Chart Levels &amp; Book Walls</label>
+      <div class="field" style="margin-top:8px"><label>TP1 Reference R</label><input type="number" step="0.25" id="r-tp1-r" value="${r.tp1_r_reference}"></div>
+      <div class="field" style="margin-top:8px"><label>TP1 Scale-Out %</label><input type="number" step="5" id="r-tp1-pct" value="${r.tp1_scale_out_pct}"></div>
+      <div class="field" style="margin-top:8px"><label>TP2 Reference R</label><input type="number" step="0.25" id="r-tp2-r" value="${r.tp2_r_reference}"></div>
+      <div class="field" style="margin-top:8px"><label>Max 3d Funding Drag (% of Target)</label><input type="number" step="5" id="r-fund-cap" value="${r.max_funding_profit_pct}"></div>
+    </div>
+
+    <div class="rule-card">
+      <h3>Liquidity Gate &amp; Tilt Notices</h3>
+      <label class="chk-row"><input type="checkbox" id="r-liq-gate" ${r.liquidity_gate_enabled?'checked':''}> Liquidity &amp; Spread Gate ON</label>
+      <div class="field" style="margin-top:6px"><label>Max Spread (bps)</label><input type="number" step="1" id="r-max-spread" value="${r.max_spread_bps}"></div>
+      <div class="field" style="margin-top:6px"><label>Min ±1% Book Depth ($)</label><input type="number" step="5000" id="r-min-depth" value="${r.min_depth_1pct_usd}"></div>
+      <label class="chk-row"><input type="checkbox" id="r-xyz-off" ${r.warn_offhours_xyz?'checked':''}> Warn on Off-Hours xyz: Equity Perps</label>
+      <hr style="border:0;border-top:1px solid var(--border);margin:10px 0">
+      <label class="chk-row"><input type="checkbox" id="r-tilt-warn" ${r.tilt_warning_enabled?'checked':''}> Show Tilt / Loss-Chasing Warning on Tickets</label>
+      <label class="chk-row"><input type="checkbox" id="r-tilt-halt" ${r.tilt_hard_halt?'checked':''}> Hard-Halt Grok Scans on Tilt Trigger</label>
+      <label class="chk-row"><input type="checkbox" id="r-pause" ${r.manual_pause?'checked':''}> Manual Pause All Grok Scans</label>
+      <div class="form-row" style="margin-top:6px">
+        <div class="field"><label>24h Losses Trigger</label><input type="number" id="r-tilt-n" value="${r.tilt_stopouts_24h}"></div>
+        <div class="field"><label>24h Loss %</label><input type="number" step="0.5" id="r-tilt-pct" value="${r.tilt_loss_24h_pct}"></div>
+        <div class="field"><label>Coin Cooldown (h)</label><input type="number" id="r-cd-h" value="${r.same_coin_cooldown_hours}"></div>
+      </div>
+    </div>
+  `;
+}
+
+// --- Actions ---
+
+async function syncNow() {
+  const btn = document.getElementById('btn-sync');
+  btn.disabled = true; btn.textContent = 'Syncing...';
+  try {
+    const res = await api('/journal/sync', {method:'POST'});
+    toast(`Synced Hyperliquid (${res.newly_added_count} new closed trades)`);
+    await loadDashboard(true);
+  } catch (e) { toast('Sync error: ' + e.message); }
+  finally { btn.disabled = false; btn.textContent = 'Sync HL Now'; }
+}
+
+async function pollWalletsNow() {
+  try {
+    const res = await api('/tracked-wallets/poll', {method:'POST'});
+    toast(`Polled wallets (${res.new_events_count} new events)`);
+    await loadDashboard(false);
+  } catch (e) { toast('Poll error: ' + e.message); }
+}
+
+async function runLiveChartScan() {
+  const coin = document.getElementById('scan-coin').value.trim();
+  const side = document.getElementById('scan-side').value;
+  if (!coin) return;
+  const out = document.getElementById('live-chart-result');
+  out.classList.remove('hidden');
+  out.innerHTML = '<div class="muted">Fetching live Hyperliquid candles, L2 order book, OI &amp; funding...</div>';
+  try {
+    const q = '/chart?coin=' + encodeURIComponent(coin) + (side ? '&side=' + side : '');
+    const d = await api(q);
+    const l2 = d.liquidity_orderbook;
+    const t4 = d.technicals['4h'];
+    const t1d = d.technicals['1d'];
+    const t1h = d.technicals['1h'];
+    const cr = d.oi_and_crowding;
+    out.innerHTML = `
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
+        <strong style="font-size:16px">${esc(d.coin)}</strong>
+        <span class="pill blue">Mark ${d.market.mark_px}</span>
+        <span class="pill">Max Lev ${d.market.max_leverage}x</span>
+        ${tierBadge(d.token_tier)}
+        <span class="pill ${l2.gate_status==='pass'?'green':l2.gate_status==='fail'?'red':'amber'}">Liq Gate: ${esc(l2.gate_status)} (${esc(l2.gate_note)})</span>
+        <span class="pill">BTC 4H: ${esc(d.btc_regime.trend_4h)} (${d.btc_regime.close})</span>
+      </div>
+      <div class="grid-3">
+        <div>
+          <strong>Structure (1D / 4H / 1H)</strong><br>
+          1D: ${esc(t1d.trend)} · RSI ${t1d.rsi14 ?? '--'} · EMA20 ${t1d.ema20 ?? '--'}<br>
+          4H: ${esc(t4.trend)} · RSI ${t4.rsi14 ?? '--'} · EMA20 ${t4.ema20 ?? '--'} (${t4.dist_from_ema20_atrs ?? '--'} ATR)<br>
+          1H: ${esc(t1h.trend)} · ATR ${t1h.atr14 ?? '--'} (${t1h.atr_pct ?? '--'}%)<br>
+          4H Res: ${(t4.resistance_above||[]).join(', ') || '--'}<br>
+          4H Sup: ${(t4.support_below||[]).join(', ') || '--'}
+        </div>
+        <div>
+          <strong>L2 Order Book</strong><br>
+          Spread: <strong>${l2.spread_bps} bps</strong> (Slip Buy ${l2.est_buy_slippage_bps} / Sell ${l2.est_sell_slippage_bps} bps)<br>
+          ±1% Depth: Bid ${fmtUsd(l2.bid_depth_1pct_usd)} · Ask ${fmtUsd(l2.ask_depth_1pct_usd)} (${l2.bid_ask_imbalance_1pct}x)<br>
+          Bid Walls: ${(l2.top_bid_walls||[]).map(w=>`${w.px} ($${Math.round(w.usd/1000)}k)`).join(', ') || '--'}<br>
+          Ask Walls: ${(l2.top_ask_walls||[]).map(w=>`${w.px} ($${Math.round(w.usd/1000)}k)`).join(', ') || '--'}
+        </div>
+        <div>
+          <strong>OI &amp; Funding Crowding</strong><br>
+          OI: ${fmtUsd(cr.oi_usd)} (4h: ${cr.oi_change_4h_pct ?? '--'}% · 24h: ${cr.oi_change_24h_pct ?? '--'}%)<br>
+          HL Funding: <strong>${cr.hl_funding_annual_pct}%/yr</strong><br>
+          Cross-Venue: ${esc(JSON.stringify(cr.cross_venue_funding_annual_pct))}<br>
+          Signal: <span class="pill">${esc(cr.crowding_signal)}</span>
+        </div>
+      </div>
+      ${d.warnings.length ? `<div style="margin-top:8px;color:var(--amber)"><strong>Warnings:</strong> ${esc(d.warnings.join(' | '))}</div>` : ''}
+    `;
+  } catch (e) {
+    out.innerHTML = `<div class="neg">Error: ${esc(e.message)}</div>`;
+  }
+}
+
+async function moveAccount(idx, delta) {
+  const arr = [...STATE.x_accounts];
+  const j = idx + delta;
+  if (j < 0 || j >= arr.length) return;
+  [arr[idx], arr[j]] = [arr[j], arr[idx]];
+  try {
+    await api('/accounts/reorder', {method:'POST', body:JSON.stringify({ordered_ids: arr.map(a=>a.id)})});
+    toast('Reordered X accounts');
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function quickUpdateAccount(id, patch) {
+  const cur = STATE.x_accounts.find(a => a.id === id);
+  if (!cur) return;
+  try {
+    await api('/accounts/' + id, {method:'PUT', body:JSON.stringify({...cur, ...patch})});
+    toast('Updated ' + cur.display_name);
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+function openAccountModal(id) {
+  const a = STATE.x_accounts.find(x => x.id === id);
+  if (!a) return;
+  document.getElementById('am-id').value = a.id;
+  document.getElementById('am-handle').value = a.handle;
+  document.getElementById('am-name').value = a.display_name;
+  document.getElementById('am-cat').value = a.category;
+  document.getElementById('am-feed').value = a.feed_type;
+  document.getElementById('am-spec').value = a.specialties || '';
+  document.getElementById('am-fnotes').value = a.feed_notes || '';
+  document.getElementById('am-notes').value = a.notes || '';
+  document.getElementById('am-active').checked = !!a.active;
+  document.getElementById('acc-modal').classList.remove('hidden');
+}
+
+async function saveAccountEdit() {
+  const id = Number(document.getElementById('am-id').value);
+  const body = {
+    handle: document.getElementById('am-handle').value.trim(),
+    display_name: document.getElementById('am-name').value.trim(),
+    category: document.getElementById('am-cat').value,
+    feed_type: document.getElementById('am-feed').value,
+    specialties: document.getElementById('am-spec').value.trim(),
+    feed_notes: document.getElementById('am-fnotes').value.trim(),
+    notes: document.getElementById('am-notes').value.trim(),
+    active: document.getElementById('am-active').checked,
+  };
+  try {
+    await api('/accounts/' + id, {method:'PUT', body:JSON.stringify(body)});
+    closeModal('acc-modal');
+    toast('Saved X account');
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function addXAccount() {
+  const body = {
+    handle: document.getElementById('new-x-handle').value.trim(),
+    display_name: document.getElementById('new-x-name').value.trim(),
+    category: document.getElementById('new-x-cat').value,
+    feed_type: document.getElementById('new-x-feed').value,
+    notes: document.getElementById('new-x-notes').value.trim(),
+  };
+  if (!body.handle) return toast('Handle is required');
+  try {
+    await api('/accounts', {method:'POST', body:JSON.stringify(body)});
+    document.getElementById('new-x-handle').value = '';
+    document.getElementById('new-x-name').value = '';
+    document.getElementById('new-x-notes').value = '';
+    toast('Added @' + body.handle);
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function deleteAccount(id, handle) {
+  if (!confirm('Delete @' + handle + '?')) return;
+  try {
+    await api('/accounts/' + id, {method:'DELETE'});
+    toast('Deleted @' + handle);
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function addWallet() {
+  const body = {
+    label: document.getElementById('new-w-label').value.trim(),
+    address: document.getElementById('new-w-addr').value.trim(),
+    linked_handle: document.getElementById('new-w-handle').value.trim(),
+    wallet_kind: document.getElementById('new-w-kind').value,
+    confirmed: document.getElementById('new-w-conf').value === '1',
+  };
+  try {
+    await api('/tracked-wallets', {method:'POST', body:JSON.stringify(body)});
+    document.getElementById('new-w-label').value = '';
+    document.getElementById('new-w-addr').value = '';
+    document.getElementById('new-w-handle').value = '';
+    toast('Added wallet');
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function toggleWallet(id, active) {
+  const w = STATE.tracked_wallets.find(x => x.id === id);
+  if (!w) return;
+  try {
+    await api('/tracked-wallets/' + id, {method:'PUT', body:JSON.stringify({...w, active})});
+    toast('Updated wallet');
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function deleteWallet(id, label) {
+  if (!confirm('Delete wallet ' + label + '?')) return;
+  try {
+    await api('/tracked-wallets/' + id, {method:'DELETE'});
+    toast('Deleted wallet');
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function addToken() {
+  const body = {
+    coin: document.getElementById('new-tok-coin').value.trim(),
+    tier: document.getElementById('new-tok-tier').value,
+    notes: document.getElementById('new-tok-notes').value.trim(),
+  };
+  if (!body.coin) return toast('Enter a coin ticker');
+  try {
+    await api('/tokens', {method:'POST', body:JSON.stringify(body)});
+    document.getElementById('new-tok-coin').value = '';
+    document.getElementById('new-tok-notes').value = '';
+    toast('Saved ' + body.coin);
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function moveToken(id, coin, tier, notes) {
+  try {
+    await api('/tokens/' + id, {method:'PUT', body:JSON.stringify({coin, tier, notes})});
+    toast(`Moved ${coin} → ${tier}`);
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function deleteToken(id) {
+  try {
+    await api('/tokens/' + id, {method:'DELETE'});
+    toast('Removed token');
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function setSignalStatus(id, status) {
+  try {
+    await api('/signals/' + id, {method:'PATCH', body:JSON.stringify({status})});
+    toast('Signal #' + id + ' → ' + status);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+function openTradeModal(id) {
+  const t = STATE.scoreboard.trades.find(x => x.id === id);
+  if (!t) return;
+  document.getElementById('tm-id').value = t.id;
+  document.getElementById('tm-title').textContent = `${t.coin} ${t.direction} (${fmtUsd(t.net_incl_funding, true)})`;
+  document.getElementById('tm-credit').value = t.credit || '';
+  document.getElementById('tm-cat').value = t.category || '';
+  document.getElementById('tm-why').value = t.why_takeaway || '';
+  document.getElementById('tm-tag').innerHTML = STATE.execution_tags.map(tg =>
+    `<option value="${esc(tg)}" ${t.execution_tag===tg?'selected':''}>${esc(tg || '(None)')}</option>`
+  ).join('');
+  document.getElementById('credit-datalist').innerHTML =
+    STATE.x_accounts.map(a => `<option value="${esc(a.handle)}">${esc(a.display_name)}</option>`).join('') +
+    '<option value="Self">Self</option><option value="Unassigned">Unassigned</option>';
+  document.getElementById('trade-modal').classList.remove('hidden');
+}
+
+async function saveTradeEdit() {
+  const id = Number(document.getElementById('tm-id').value);
+  const body = {
+    credit: document.getElementById('tm-credit').value.trim() || 'Unassigned',
+    category: document.getElementById('tm-cat').value,
+    execution_tag: document.getElementById('tm-tag').value,
+    why_takeaway: document.getElementById('tm-why').value.trim(),
+  };
+  try {
+    await api('/trades/' + id, {method:'PATCH', body:JSON.stringify(body)});
+    closeModal('trade-modal');
+    toast('Saved trade #' + id);
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function saveWalletSettings() {
+  const body = {
+    label: document.getElementById('w-label').value.trim() || 'main-wallet',
+    address: document.getElementById('w-addr').value.trim(),
+    dexes: (STATE.wallet && STATE.wallet.dexes) || ['', 'xyz', 'io'],
+  };
+  try {
+    await api('/wallet', {method:'PUT', body:JSON.stringify(body)});
+    toast('Saved Hyperliquid wallet');
+    await loadDashboard(true);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function saveRules() {
+  const body = {
+    standard_risk_pct: Number(document.getElementById('r-std-risk').value),
+    high_conviction_risk_pct: Number(document.getElementById('r-hi-risk').value),
+    max_risk_pct: Number(document.getElementById('r-max-risk').value),
+    max_open_positions: Number(document.getElementById('r-max-pos').value),
+    max_open_risk_pct: Number(document.getElementById('r-max-open-risk').value),
+    allow_scaled_averaging: document.getElementById('r-scale-avg').checked,
+    starter_tranche_pct: Number(document.getElementById('r-t1-pct').value),
+    add_tranche_pct: Number(document.getElementById('r-t2-pct').value),
+    min_stop_atr_mult: Number(document.getElementById('r-min-atr').value),
+    anchor_tp_to_chart_levels: document.getElementById('r-anchor-tp').checked,
+    tp1_r_reference: Number(document.getElementById('r-tp1-r').value),
+    tp1_scale_out_pct: Number(document.getElementById('r-tp1-pct').value),
+    tp2_r_reference: Number(document.getElementById('r-tp2-r').value),
+    max_funding_profit_pct: Number(document.getElementById('r-fund-cap').value),
+    liquidity_gate_enabled: document.getElementById('r-liq-gate').checked,
+    max_spread_bps: Number(document.getElementById('r-max-spread').value),
+    min_depth_1pct_usd: Number(document.getElementById('r-min-depth').value),
+    warn_offhours_xyz: document.getElementById('r-xyz-off').checked,
+    tilt_warning_enabled: document.getElementById('r-tilt-warn').checked,
+    tilt_hard_halt: document.getElementById('r-tilt-halt').checked,
+    manual_pause: document.getElementById('r-pause').checked,
+    tilt_stopouts_24h: Number(document.getElementById('r-tilt-n').value),
+    tilt_loss_24h_pct: Number(document.getElementById('r-tilt-pct').value),
+    same_coin_cooldown_hours: Number(document.getElementById('r-cd-h').value),
+  };
+  try {
+    await api('/rules', {method:'PUT', body:JSON.stringify(body)});
+    toast('Saved Rules & Risk settings');
+    await loadDashboard(false);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+loadDashboard(true);
+</script>
+</body>
+</html>
+"""

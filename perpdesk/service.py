@@ -1,0 +1,1062 @@
+"""Core business logic for Perp Desk (control panel, TA/liquidity brief, wallet monitor, journal)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+from perpdesk.analytics import (
+    analyze_crowding,
+    analyze_l2_book,
+    analyze_timeframe,
+    calculate_position_sizing,
+    rollup_closed_trades,
+    round_px,
+)
+from perpdesk.config import Settings
+from perpdesk.db import CATEGORIES, EXECUTION_TAGS, TOKEN_TIERS, Database
+from perpdesk.hyperliquid import HyperliquidClient, HyperliquidError, parse_coin_dex
+
+log = logging.getLogger("perpdesk.service")
+
+
+class ValidationError(ValueError):
+    pass
+
+
+class NotFoundError(KeyError):
+    pass
+
+
+class PerpDeskService:
+    def __init__(self, db: Database, hl: HyperliquidClient, settings: Settings):
+        self.db = db
+        self.hl = hl
+        self.settings = settings
+
+    # --- Helpers ---
+
+    def _is_xyz_offhours(self) -> bool:
+        now_et = datetime.now(self.settings.tz)
+        if now_et.weekday() >= 5:
+            return True
+        mins = now_et.hour * 60 + now_et.minute
+        return mins < (9 * 60 + 30) or mins >= (16 * 60)
+
+    def _tilt_status(self, account_value_usd: float) -> dict[str, Any]:
+        rules = self.db.get_rules()
+        recent = self.db.recent_stopouts_and_losses(hours=24)
+        losses = [t for t in recent if float(t["net_ex_funding"]) < 0]
+        net_24h = round(sum(float(t["net_incl_funding"]) for t in recent), 2)
+        loss_pct_24h = (
+            round((abs(min(net_24h, 0.0)) / account_value_usd) * 100.0, 2)
+            if account_value_usd > 0
+            else 0.0
+        )
+
+        stopout_threshold = int(rules.get("tilt_stopouts_24h", 2))
+        loss_threshold = float(rules.get("tilt_loss_24h_pct", 5.0))
+        cooldown_h = int(rules.get("same_coin_cooldown_hours", 12))
+        now_ms = int(time.time() * 1000)
+
+        recent_loss_coins = sorted(
+            {
+                t["coin"]
+                for t in losses
+                if cooldown_h > 0 and (now_ms - int(t["end_ts_ms"])) <= cooldown_h * 3600 * 1000
+            }
+        )
+
+        reasons: list[str] = []
+        if len(losses) >= stopout_threshold:
+            reasons.append(f"{len(losses)} losing trades in last 24h (threshold {stopout_threshold})")
+        if loss_pct_24h >= loss_threshold:
+            reasons.append(f"24h drawdown {loss_pct_24h}% >= {loss_threshold}% threshold")
+
+        manual_pause = bool(rules.get("manual_pause", False))
+        warning_active = bool(reasons) and bool(rules.get("tilt_warning_enabled", True))
+        halted = manual_pause or (bool(reasons) and bool(rules.get("tilt_hard_halt", False)))
+        if manual_pause:
+            reasons.insert(0, "Manual pause enabled in Rules & Risk")
+
+        return {
+            "halted": halted,
+            "manual_pause": manual_pause,
+            "warning_active": warning_active,
+            "losses_24h": len(losses),
+            "net_pnl_24h_usd": net_24h,
+            "loss_pct_24h": loss_pct_24h,
+            "cooldown_coins": recent_loss_coins,
+            "reasons": reasons,
+        }
+
+    # --- Live User Book ---
+
+    def get_live_book(self) -> dict[str, Any]:
+        wallet = self.db.get_user_wallet()
+        address = str(wallet.get("address") or "").strip()
+        dexes = wallet.get("dexes") or ["", "xyz", "io"]
+        if not address:
+            tilt = self._tilt_status(0.0)
+            return {
+                "wallet_label": wallet.get("label") or "main-wallet",
+                "wallet_address": "",
+                "whole_account_usd": 0.0,
+                "spot_usdc": 0.0,
+                "spot_hype": 0.0,
+                "hype_mid": 0.0,
+                "open_positions": [],
+                "open_positions_count": 0,
+                "resting_entries": [],
+                "total_open_risk_usd": 0.0,
+                "total_open_risk_pct": 0.0,
+                "tilt": tilt,
+                "unconfigured": True,
+            }
+
+        # Whole account value = spot USDC total + spot HYPE at mid (exclude MAX, never add perp equity)
+        spot = self.hl.get_spot_state(address)
+        balances = spot.get("balances") or []
+        usdc_total = 0.0
+        hype_total = 0.0
+        for b in balances:
+            coin = str(b.get("coin") or "").upper()
+            tot = float(b.get("total") or 0.0)
+            if coin == "USDC":
+                usdc_total += tot
+            elif coin == "HYPE":
+                hype_total += tot
+
+        hype_mid = 0.0
+        if hype_total > 0:
+            try:
+                mids = self.hl.get_all_mids("")
+                hype_mid = float(mids.get("HYPE") or 0.0)
+            except Exception:
+                hype_mid = 0.0
+        whole_account_usd = round(usdc_total + hype_total * hype_mid, 2)
+
+        positions: list[dict[str, Any]] = []
+        resting_entries: list[dict[str, Any]] = []
+        total_open_risk_usd = 0.0
+
+        for dex in dexes:
+            try:
+                state = self.hl.get_perp_state(address, dex)
+                orders = self.hl.get_open_orders(address, dex)
+                universe, ctxs = self.hl.get_meta_and_asset_ctxs(dex)
+                ctx_by_coin = {
+                    str(m.get("name") or "").upper(): c for m, c in zip(universe, ctxs)
+                }
+            except Exception as e:
+                log.warning("Failed reading dex '%s' for %s: %s", dex, address, e)
+                continue
+
+            # Index trigger stops/TPs by coin
+            stops_by_coin: dict[str, list[dict[str, Any]]] = {}
+            tps_by_coin: dict[str, list[dict[str, Any]]] = {}
+            for o in orders:
+                ocoin = str(o.get("coin") or "")
+                is_ro = bool(o.get("reduceOnly"))
+                is_trig = bool(o.get("isTrigger"))
+                otype = str(o.get("orderType") or "").lower()
+                if is_ro and is_trig:
+                    if "stop" in otype:
+                        stops_by_coin.setdefault(ocoin.upper(), []).append(o)
+                    elif "take profit" in otype or "tp" in otype:
+                        tps_by_coin.setdefault(ocoin.upper(), []).append(o)
+                elif not is_ro:
+                    resting_entries.append(
+                        {
+                            "coin": ocoin,
+                            "dex": dex,
+                            "side": "Long" if str(o.get("side") or "").upper() == "B" else "Short",
+                            "limit_px": float(o.get("limitPx") or 0.0),
+                            "size": float(o.get("sz") or 0.0),
+                            "order_type": o.get("orderType") or "Limit",
+                        }
+                    )
+
+            for ap in state.get("assetPositions") or []:
+                p = ap.get("position") or {}
+                szi = float(p.get("szi") or 0.0)
+                if abs(szi) < 1e-12:
+                    continue
+                coin = str(p.get("coin") or "")
+                side = "Long" if szi > 0 else "Short"
+                size = abs(szi)
+                entry_px = float(p.get("entryPx") or 0.0)
+                pos_val = abs(float(p.get("positionValue") or 0.0))
+                upnl = float(p.get("unrealizedPnl") or 0.0)
+                liq_px = float(p.get("liquidationPx") or 0.0) if p.get("liquidationPx") else None
+                lev_obj = p.get("leverage") or {}
+                lev_val = float(lev_obj.get("value") or 0.0)
+
+                ctx = ctx_by_coin.get(coin.upper()) or {}
+                mark_px = float(ctx.get("markPx") or entry_px)
+                funding_hourly = float(ctx.get("funding") or 0.0)
+                daily_funding_usd = round(
+                    pos_val * funding_hourly * 24.0 * (-1.0 if side == "Long" else 1.0), 2
+                )
+
+                # Match real stop triggerPx
+                coin_stops = stops_by_coin.get(coin.upper()) or []
+                coin_tps = tps_by_coin.get(coin.upper()) or []
+                stop_px = float(coin_stops[0].get("triggerPx") or 0.0) if coin_stops else None
+                tp_px = float(coin_tps[0].get("triggerPx") or 0.0) if coin_tps else None
+
+                risk_usd = None
+                if stop_px and entry_px > 0:
+                    if (side == "Long" and stop_px < entry_px) or (side == "Short" and stop_px > entry_px):
+                        risk_usd = round(size * abs(entry_px - stop_px), 2)
+                        total_open_risk_usd += risk_usd
+                    else:
+                        risk_usd = 0.0  # Stop is already at or past breakeven!
+
+                positions.append(
+                    {
+                        "coin": coin,
+                        "dex": dex,
+                        "side": side,
+                        "size": size,
+                        "entry_px": round_px(entry_px),
+                        "mark_px": round_px(mark_px),
+                        "notional_usd": round(pos_val, 2),
+                        "unrealized_pnl": round(upnl, 2),
+                        "stop_px": round_px(stop_px) if stop_px else None,
+                        "tp_px": round_px(tp_px) if tp_px else None,
+                        "risk_to_stop_usd": risk_usd,
+                        "daily_funding_usd": daily_funding_usd,
+                        "hl_leverage_setting": lev_val,
+                        "liquidation_px": round_px(liq_px) if liq_px else None,
+                    }
+                )
+
+        open_risk_pct = (
+            round((total_open_risk_usd / whole_account_usd) * 100.0, 2)
+            if whole_account_usd > 0
+            else 0.0
+        )
+        tilt = self._tilt_status(whole_account_usd)
+        return {
+            "wallet_label": wallet.get("label") or "main-wallet",
+            "wallet_address": address,
+            "whole_account_usd": whole_account_usd,
+            "spot_usdc": round(usdc_total, 2),
+            "spot_hype": round(hype_total, 4),
+            "hype_mid": round_px(hype_mid),
+            "open_positions": positions,
+            "open_positions_count": len(positions),
+            "resting_entries": resting_entries,
+            "total_open_risk_usd": round(total_open_risk_usd, 2),
+            "total_open_risk_pct": open_risk_pct,
+            "tilt": tilt,
+        }
+
+    # --- Scan Config for Grok ---
+
+    def get_scan_config(self, *, include_live_book: bool = True) -> dict[str, Any]:
+        rules = self.db.get_rules()
+        accounts = self.db.list_x_accounts(active_only=True)
+        grouped: dict[str, list[dict[str, Any]]] = {cat: [] for cat in CATEGORIES}
+        for a in accounts:
+            grouped.setdefault(a["category"], []).append(
+                {
+                    "rank": a["rank"],
+                    "handle": a["handle"],
+                    "display_name": a["display_name"],
+                    "feed_type": a["feed_type"],
+                    "feed_notes": a["feed_notes"],
+                    "specialties": a["specialties"],
+                    "notes": a["notes"],
+                }
+            )
+
+        tiers = self.db.list_token_tiers()
+        token_tiers = {
+            "favorites_long_bias": [t["coin"] for t in tiers if t["tier"] == "favorite"],
+            "neutral": [t["coin"] for t in tiers if t["tier"] == "neutral"],
+            "short_candidates": [t["coin"] for t in tiers if t["tier"] == "short_candidate"],
+        }
+
+        wallets = [
+            {
+                "label": w["label"],
+                "address": w["address"],
+                "linked_handle": w["linked_handle"],
+                "confirmed": bool(w["confirmed"]),
+                "wallet_kind": w["wallet_kind"],
+            }
+            for w in self.db.list_tracked_wallets(active_only=True)
+        ]
+
+        live_book = None
+        if include_live_book:
+            try:
+                live_book = self.get_live_book()
+            except Exception as e:
+                log.warning("Live book unavailable during scan config: %s", e)
+
+        tilt = (live_book or {}).get("tilt") or self._tilt_status(0.0)
+        unseen_wallet_alerts = self.db.list_wallet_events(unseen_only=True, limit=10)
+
+        return {
+            "halted": bool(tilt["halted"]),
+            "tilt_status": tilt,
+            "accounts_by_category": grouped,
+            "token_tiers": token_tiers,
+            "tracked_wallets": wallets,
+            "unseen_wallet_alerts_count": len(unseen_wallet_alerts),
+            "rules": {
+                "standard_risk_pct": rules["standard_risk_pct"],
+                "high_conviction_risk_pct": rules["high_conviction_risk_pct"],
+                "max_risk_pct": rules["max_risk_pct"],
+                "max_open_positions": rules["max_open_positions"],
+                "max_open_risk_pct": rules["max_open_risk_pct"],
+                "allow_scaled_averaging": rules["allow_scaled_averaging"],
+                "starter_tranche_pct": rules["starter_tranche_pct"],
+                "add_tranche_pct": rules["add_tranche_pct"],
+                "tp1_r_reference": rules["tp1_r_reference"],
+                "tp1_scale_out_pct": rules["tp1_scale_out_pct"],
+                "tp2_r_reference": rules["tp2_r_reference"],
+                "anchor_tp_to_chart_levels": rules["anchor_tp_to_chart_levels"],
+                "liquidity_gate_enabled": rules["liquidity_gate_enabled"],
+                "max_spread_bps": rules["max_spread_bps"],
+                "min_depth_1pct_usd": rules["min_depth_1pct_usd"],
+                "warn_offhours_xyz": rules["warn_offhours_xyz"],
+            },
+            "live_book_summary": (
+                {
+                    "whole_account_usd": live_book["whole_account_usd"],
+                    "open_positions_count": live_book["open_positions_count"],
+                    "total_open_risk_pct": live_book["total_open_risk_pct"],
+                    "open_coins": [f"{p['coin']} ({p['side']})" for p in live_book["open_positions"]],
+                }
+                if live_book
+                else None
+            ),
+            "category_guidance": {
+                "Market": (
+                    "Direct momentum/conviction calls (e.g., 'going long BTC here'). "
+                    "Do not wait for a deep pullback unless hyper-extended. On high-conviction longs, "
+                    "offer optional starter + add-lower scaled tranches that stay inside total 1R risk."
+                ),
+                "Technical Setups": (
+                    "Key-level, chart, and dip-bid traders. Anchor limit entries to real 4H/1H structure "
+                    "and L2 order book walls; include Cancel-if invalidation and 48h expiry."
+                ),
+                "Macro Analysis": (
+                    "Themes, catalysts, and sentiment. Use for bias/confluence, or surface a standalone "
+                    "trade only when tied to a concrete catalyst + clean chart & liquidity structure."
+                ),
+            },
+        }
+
+    # --- Chart & Liquidity Brief (for AI Technical Analysis) ---
+
+    def get_chart_and_liquidity(self, coin: str, side: str | None = None) -> dict[str, Any]:
+        dex, norm = parse_coin_dex(coin)
+        rules = self.db.get_rules()
+        now_ms = int(time.time() * 1000)
+
+        ctx = self.hl.get_asset_context(norm)
+        if ctx is None:
+            raise NotFoundError(f"Coin '{norm}' not found on Hyperliquid dex '{dex or 'main'}'")
+        exact_coin = ctx["coin"]
+
+        # Multi-timeframe candles (1D=90d, 4H=20d, 1H=4d)
+        c_1d = self.hl.get_candles(exact_coin, "1d", now_ms - 95 * 86400 * 1000, now_ms)
+        c_4h = self.hl.get_candles(exact_coin, "4h", now_ms - 22 * 86400 * 1000, now_ms)
+        c_1h = self.hl.get_candles(exact_coin, "1h", now_ms - 5 * 86400 * 1000, now_ms)
+
+        ta_1d = analyze_timeframe(c_1d, "1d")
+        ta_4h = analyze_timeframe(c_4h, "4h")
+        ta_1h = analyze_timeframe(c_1h, "1h")
+
+        # BTC 4h context (skip duplicate fetch if target is BTC)
+        if exact_coin.upper() == "BTC":
+            btc_regime = {
+                "trend_4h": ta_4h.get("trend"),
+                "close": ta_4h.get("close"),
+                "ema20_4h": ta_4h.get("ema20"),
+                "rsi14_4h": ta_4h.get("rsi14"),
+            }
+        else:
+            btc_4h_raw = self.hl.get_candles("BTC", "4h", now_ms - 15 * 86400 * 1000, now_ms)
+            btc_ta = analyze_timeframe(btc_4h_raw, "4h")
+            btc_regime = {
+                "trend_4h": btc_ta.get("trend"),
+                "close": btc_ta.get("close"),
+                "ema20_4h": btc_ta.get("ema20"),
+                "rsi14_4h": btc_ta.get("rsi14"),
+            }
+
+        # L2 order book (tight + wider sigFigs for macro walls)
+        book_tight = self.hl.get_l2_book(exact_coin)
+        try:
+            book_wide = self.hl.get_l2_book(exact_coin, n_sig_figs=4)
+        except Exception:
+            book_wide = None
+        liquidity = analyze_l2_book(book_tight, wide_book=book_wide, rules=rules)
+
+        # OI deltas from our 15-min SQLite snapshots + cross-venue funding
+        oi_4h_ref = self.db.get_oi_reference(exact_coin, now_ms - 4 * 3600 * 1000)
+        oi_24h_ref = self.db.get_oi_reference(exact_coin, now_ms - 24 * 3600 * 1000)
+        try:
+            pred = self.hl.get_predicted_fundings().get(exact_coin.upper(), {})
+        except Exception:
+            pred = {}
+        crowding = analyze_crowding(
+            funding_annual_pct=ctx["funding_annual_pct"],
+            oi_usd=ctx["oi_usd"],
+            oi_4h_ago_usd=(oi_4h_ref or {}).get("oi_usd"),
+            oi_24h_ago_usd=(oi_24h_ref or {}).get("oi_usd"),
+            cross_venue_funding=pred,
+        )
+
+        # Token tier directional bias (informational, never restrictive)
+        tier_row = self.db.get_token_tier_map().get(exact_coin.upper())
+        tier_name = tier_row["tier"] if tier_row else "unranked"
+        tier_bias_note = {
+            "favorite": "Favorite Token (Long Bias): comfortable sizing up on high-conviction longs.",
+            "neutral": "Neutral Token: trade either direction at standard sizing.",
+            "short_candidate": "Least-Favorite Token (Short Candidate): strong candidate for shorts on pops; stay selective on longs.",
+            "unranked": "Unranked token: standard evaluation.",
+        }[tier_name]
+
+        warnings: list[str] = []
+        if liquidity.get("gate_status") == "fail":
+            warnings.append(f"Liquidity gate failed: {liquidity.get('gate_note')}")
+        elif liquidity.get("gate_status") == "warn":
+            warnings.append(f"Liquidity caution: {liquidity.get('gate_note')}")
+        if dex == "xyz" and bool(rules.get("warn_offhours_xyz", True)) and self._is_xyz_offhours():
+            warnings.append("Off-hours xyz: equity perp — book thins after 4 PM ET / weekends; stops can slip.")
+        if side and side.lower() == "long" and crowding["crowding_signal"] == "crowded_long_caution":
+            warnings.append("Crowded long positioning (elevated funding/OI) — watch for flush before entering.")
+        if side and side.lower() == "short" and crowding["crowding_signal"] == "crowded_short_squeeze_risk":
+            warnings.append("Crowded short positioning (negative funding) — elevated short-squeeze risk.")
+
+        return {
+            "coin": exact_coin,
+            "dex": dex or "main",
+            "side_requested": side,
+            "token_tier": tier_name,
+            "token_tier_note": tier_bias_note,
+            "market": {
+                "mark_px": round_px(ctx["mark_px"]),
+                "mid_px": round_px(ctx["mid_px"]),
+                "oracle_px": round_px(ctx["oracle_px"]),
+                "day_change_pct": (
+                    round(((ctx["mark_px"] - ctx["prev_day_px"]) / ctx["prev_day_px"]) * 100.0, 2)
+                    if ctx["prev_day_px"] > 0
+                    else None
+                ),
+                "day_ntl_vlm_usd": ctx["day_ntl_vlm"],
+                "max_leverage": ctx["max_leverage"],
+                "sz_decimals": ctx["sz_decimals"],
+            },
+            "btc_regime": btc_regime,
+            "technicals": {
+                "1d": ta_1d,
+                "4h": ta_4h,
+                "1h": ta_1h,
+            },
+            "liquidity_orderbook": liquidity,
+            "oi_and_crowding": crowding,
+            "warnings": warnings,
+        }
+
+    # --- Trade Ticket Calculator + Optional Signal Logging ---
+
+    def calculate_trade_ticket(self, params: dict[str, Any]) -> dict[str, Any]:
+        coin = str(params.get("coin") or "").strip()
+        side = str(params.get("side") or "").strip().lower()
+        entry_px = float(params.get("entry_px") or 0.0)
+        stop_px = float(params.get("stop_px") or 0.0)
+        tp1_px = float(params["tp1_px"]) if params.get("tp1_px") is not None else None
+        tp2_px = float(params["tp2_px"]) if params.get("tp2_px") is not None else None
+        add_px = float(params["add_px"]) if params.get("add_px") is not None else None
+        conviction = str(params.get("conviction") or "standard").strip().lower()
+        sources = params.get("sources") or []
+        if isinstance(sources, str):
+            sources = [s.strip() for s in sources.split("+") if s.strip()]
+        category = str(params.get("category") or "Market").strip()
+        entry_style = str(params.get("entry_style") or ("scaled_tranches" if add_px else "market")).strip()
+        thesis = str(params.get("thesis") or "").strip()
+        ta_summary = str(params.get("ta_summary") or "").strip()
+        log_to_desk = bool(params.get("log_signal", True))
+
+        if not coin or side not in ("long", "short"):
+            raise ValidationError("coin and side ('long' or 'short') are required")
+        if entry_px <= 0 or stop_px <= 0:
+            raise ValidationError("entry_px and stop_px must be positive numbers")
+
+        dex, norm = parse_coin_dex(coin)
+        rules = self.db.get_rules()
+        ctx = self.hl.get_asset_context(norm)
+        if ctx is None:
+            raise NotFoundError(f"Coin '{norm}' not found on Hyperliquid")
+        exact_coin = ctx["coin"]
+
+        # Fetch live account value + open positions
+        book = self.get_live_book()
+        account_usd = book["whole_account_usd"]
+        if account_usd <= 0:
+            raise ValidationError("Could not determine positive whole account value from configured Hyperliquid wallet")
+
+        # Determine risk %
+        if params.get("risk_pct") is not None:
+            risk_pct = float(params["risk_pct"])
+        elif conviction == "high":
+            risk_pct = float(rules.get("high_conviction_risk_pct", 3.0))
+        else:
+            risk_pct = float(rules.get("standard_risk_pct", 2.0))
+        max_risk_pct = float(rules.get("max_risk_pct", 4.0))
+        risk_pct = min(max(risk_pct, 0.25), max_risk_pct)
+
+        # Fetch 1h ATR + live L2 book for exact slippage & stop-floor check
+        now_ms = int(time.time() * 1000)
+        c_1h = self.hl.get_candles(exact_coin, "1h", now_ms - 4 * 86400 * 1000, now_ms)
+        ta_1h = analyze_timeframe(c_1h, "1h")
+        atr_1h = ta_1h.get("atr14")
+
+        sizing = calculate_position_sizing(
+            account_value_usd=account_usd,
+            side=side,
+            entry_px=entry_px,
+            stop_px=stop_px,
+            tp1_px=tp1_px,
+            tp2_px=tp2_px,
+            add_px=add_px if bool(rules.get("allow_scaled_averaging", True)) else None,
+            risk_pct=risk_pct,
+            max_leverage=ctx["max_leverage"],
+            sz_decimals=ctx["sz_decimals"],
+            funding_hourly=ctx["funding_hourly"],
+            atr_1h=atr_1h,
+            rules=rules,
+        )
+
+        # L2 liquidity gate at actual proposed notional
+        l2_raw = self.hl.get_l2_book(exact_coin)
+        try:
+            l2_wide = self.hl.get_l2_book(exact_coin, n_sig_figs=4)
+        except Exception:
+            l2_wide = None
+        liq = analyze_l2_book(
+            l2_raw,
+            wide_book=l2_wide,
+            test_notional_usd=max(sizing["notional_usd"], 500.0),
+            rules=rules,
+        )
+
+        warnings = list(sizing["warnings"])
+        if liq.get("gate_status") == "fail":
+            warnings.append(f"Liquidity gate FAILED: {liq.get('gate_note')}")
+        elif liq.get("gate_status") == "warn":
+            warnings.append(f"Liquidity caution: {liq.get('gate_note')}")
+
+        if dex == "xyz" and bool(rules.get("warn_offhours_xyz", True)) and self._is_xyz_offhours():
+            warnings.append("Off-hours xyz: stock perp — wide spreads & gap risk after 4 PM ET / weekends.")
+
+        # Portfolio exposure & tilt checks
+        max_pos = int(rules.get("max_open_positions", 5))
+        max_open_risk = float(rules.get("max_open_risk_pct", 10.0))
+        projected_open_count = book["open_positions_count"] + 1
+        projected_open_risk_pct = round(book["total_open_risk_pct"] + sizing["planned_risk_pct"], 2)
+        if projected_open_count > max_pos:
+            warnings.append(f"Open position cap: would be {projected_open_count} open (cap {max_pos}).")
+        if projected_open_risk_pct > max_open_risk:
+            warnings.append(
+                f"Open risk cap: projected {projected_open_risk_pct}% open risk exceeds {max_open_risk}% cap."
+            )
+
+        tilt = book["tilt"]
+        if exact_coin in tilt["cooldown_coins"]:
+            warnings.append(
+                f"Same-coin cooldown notice: {exact_coin} had a recent loss within {rules.get('same_coin_cooldown_hours', 12)}h."
+            )
+        if tilt["warning_active"]:
+            warnings.append("Tilt guardrail notice: " + "; ".join(tilt["reasons"]) + " — consider smaller size.")
+
+        tier_row = self.db.get_token_tier_map().get(exact_coin.upper())
+        tier_name = tier_row["tier"] if tier_row else "unranked"
+
+        signal_row = None
+        if log_to_desk:
+            signal_row = self.db.insert_signal(
+                {
+                    "coin": exact_coin,
+                    "dex": dex,
+                    "side": side,
+                    "sources": sources,
+                    "category": category,
+                    "entry_style": entry_style,
+                    "entry_px": sizing["entry_px"],
+                    "add_px": add_px,
+                    "stop_px": sizing["stop_px"],
+                    "tp1_px": sizing["tp1_px"],
+                    "tp2_px": sizing["tp2_px"],
+                    "recommended_size": sizing["recommended_size"],
+                    "planned_risk_usd": sizing["planned_risk_usd"],
+                    "planned_risk_pct": sizing["planned_risk_pct"],
+                    "status": "surfaced",
+                    "thesis": thesis,
+                    "ta_summary": ta_summary,
+                    "liquidity": {
+                        "spread_bps": liq.get("spread_bps"),
+                        "bid_depth_1pct_usd": liq.get("bid_depth_1pct_usd"),
+                        "ask_depth_1pct_usd": liq.get("ask_depth_1pct_usd"),
+                        "gate_status": liq.get("gate_status"),
+                    },
+                    "warnings": warnings,
+                }
+            )
+
+        return {
+            "signal_id": signal_row["id"] if signal_row else None,
+            "coin": exact_coin,
+            "dex": dex or "main",
+            "side": side,
+            "token_tier": tier_name,
+            "sources": sources,
+            "category": category,
+            "entry_style": entry_style,
+            "account_value_usd": account_usd,
+            "sizing": sizing,
+            "liquidity_check": {
+                "gate_status": liq.get("gate_status"),
+                "gate_note": liq.get("gate_note"),
+                "spread_bps": liq.get("spread_bps"),
+                "est_slippage_bps": (
+                    liq.get("est_buy_slippage_bps") if side == "long" else liq.get("est_sell_slippage_bps")
+                ),
+                "bid_depth_1pct_usd": liq.get("bid_depth_1pct_usd"),
+                "ask_depth_1pct_usd": liq.get("ask_depth_1pct_usd"),
+            },
+            "portfolio_check": {
+                "current_open_positions": book["open_positions_count"],
+                "projected_open_positions": projected_open_count,
+                "max_open_positions": max_pos,
+                "current_open_risk_pct": book["total_open_risk_pct"],
+                "projected_open_risk_pct": projected_open_risk_pct,
+                "max_open_risk_pct": max_open_risk,
+            },
+            "tilt": tilt,
+            "warnings": warnings,
+        }
+
+    # --- Background OI Snapshots ---
+
+    def snapshot_open_interest(self) -> int:
+        now_ms = int(time.time() * 1000)
+        tiers = {t["coin"].upper() for t in self.db.list_token_tiers()}
+        watch_set = tiers | {"BTC", "ETH", "SOL", "ZEC", "HYPE"}
+        rows: list[dict[str, Any]] = []
+        for dex in ("", "xyz", "io"):
+            try:
+                universe, ctxs = self.hl.get_meta_and_asset_ctxs(dex)
+            except Exception as e:
+                log.warning("OI snapshot failed for dex '%s': %s", dex, e)
+                continue
+            for meta, ctx in zip(universe, ctxs):
+                name = str(meta.get("name") or "")
+                full = name if (not dex or ":" in name) else f"{dex}:{name}"
+                if full.upper() not in watch_set and name.upper() not in watch_set:
+                    continue
+                mark = float(ctx.get("markPx") or 0.0)
+                oi = float(ctx.get("openInterest") or 0.0)
+                rows.append(
+                    {
+                        "ts_ms": now_ms,
+                        "coin": full,
+                        "dex": dex,
+                        "mark_px": mark,
+                        "open_interest": oi,
+                        "oi_usd": round(oi * mark, 2),
+                        "funding_hourly": float(ctx.get("funding") or 0.0),
+                        "day_ntl_vlm": float(ctx.get("dayNtlVlm") or 0.0),
+                        "max_leverage": float(meta.get("maxLeverage") or 1.0),
+                    }
+                )
+        return self.db.insert_oi_snapshots(rows)
+
+    # --- Native Tracked Wallet Poller ---
+
+    def poll_tracked_wallets(self) -> list[dict[str, Any]]:
+        wallets = self.db.list_tracked_wallets(active_only=True)
+        now_ms = int(time.time() * 1000)
+        new_events: list[dict[str, Any]] = []
+
+        for w in wallets:
+            addr = w["address"]
+            prev = json.loads(w.get("last_state_json") or "{}")
+            is_baseline = not prev
+
+            if w.get("wallet_kind") == "stake":
+                try:
+                    ds = self.hl.get_delegator_summary(addr)
+                    cur_hype = float(ds.get("delegated") or 0.0) + float(ds.get("undelegated") or 0.0)
+                except Exception as e:
+                    log.warning("Stake poll failed for %s: %s", w["label"], e)
+                    continue
+                cur_state = {"hype_staked": round(cur_hype, 2)}
+                if not is_baseline:
+                    old_hype = float(prev.get("hype_staked") or 0.0)
+                    if old_hype > 0:
+                        pct = ((cur_hype - old_hype) / old_hype) * 100.0
+                        if abs(pct) >= float(w.get("min_change_pct") or 10.0):
+                            ev = self.db.insert_wallet_event(
+                                {
+                                    "ts_ms": now_ms,
+                                    "wallet_id": w["id"],
+                                    "wallet_label": w["label"],
+                                    "linked_handle": w["linked_handle"],
+                                    "confirmed": bool(w["confirmed"]),
+                                    "coin": "HYPE",
+                                    "event_type": "stake_change",
+                                    "side": "increase" if pct > 0 else "decrease",
+                                    "details": {
+                                        "old_hype": old_hype,
+                                        "new_hype": round(cur_hype, 2),
+                                        "change_pct": round(pct, 2),
+                                    },
+                                }
+                            )
+                            new_events.append(ev)
+                self.db.update_wallet_snapshot(w["id"], cur_state)
+                continue
+
+            # Perp wallet across main + xyz + io
+            cur_positions: dict[str, dict[str, Any]] = {}
+            for dex in ("", "xyz", "io"):
+                try:
+                    st = self.hl.get_perp_state(addr, dex)
+                except Exception:
+                    continue
+                for ap in st.get("assetPositions") or []:
+                    p = ap.get("position") or {}
+                    szi = float(p.get("szi") or 0.0)
+                    if abs(szi) < 1e-12:
+                        continue
+                    coin = str(p.get("coin") or "")
+                    cur_positions[coin] = {
+                        "szi": szi,
+                        "entry_px": float(p.get("entryPx") or 0.0),
+                        "notional_usd": round(abs(float(p.get("positionValue") or 0.0)), 2),
+                    }
+
+            if not is_baseline:
+                prev_pos = prev.get("positions") or {}
+                min_pct = float(w.get("min_change_pct") or 25.0)
+                min_usd = float(w.get("min_notional_usd") or 25000.0)
+                all_coins = set(prev_pos.keys()) | set(cur_positions.keys())
+                for coin in all_coins:
+                    old = prev_pos.get(coin)
+                    cur = cur_positions.get(coin)
+                    if old is None and cur is not None:
+                        if cur["notional_usd"] >= min_usd or bool(w["confirmed"]):
+                            ev = self.db.insert_wallet_event(
+                                {
+                                    "ts_ms": now_ms,
+                                    "wallet_id": w["id"],
+                                    "wallet_label": w["label"],
+                                    "linked_handle": w["linked_handle"],
+                                    "confirmed": bool(w["confirmed"]),
+                                    "coin": coin,
+                                    "event_type": "open",
+                                    "side": "Long" if cur["szi"] > 0 else "Short",
+                                    "details": cur,
+                                }
+                            )
+                            new_events.append(ev)
+                    elif old is not None and cur is None:
+                        if old.get("notional_usd", 0) >= min_usd or bool(w["confirmed"]):
+                            ev = self.db.insert_wallet_event(
+                                {
+                                    "ts_ms": now_ms,
+                                    "wallet_id": w["id"],
+                                    "wallet_label": w["label"],
+                                    "linked_handle": w["linked_handle"],
+                                    "confirmed": bool(w["confirmed"]),
+                                    "coin": coin,
+                                    "event_type": "close",
+                                    "side": "Long" if old["szi"] > 0 else "Short",
+                                    "details": {"previous": old},
+                                }
+                            )
+                            new_events.append(ev)
+                    elif old is not None and cur is not None:
+                        if (old["szi"] > 0) != (cur["szi"] > 0):
+                            ev = self.db.insert_wallet_event(
+                                {
+                                    "ts_ms": now_ms,
+                                    "wallet_id": w["id"],
+                                    "wallet_label": w["label"],
+                                    "linked_handle": w["linked_handle"],
+                                    "confirmed": bool(w["confirmed"]),
+                                    "coin": coin,
+                                    "event_type": "flip",
+                                    "side": "Long" if cur["szi"] > 0 else "Short",
+                                    "details": {"previous": old, "current": cur},
+                                }
+                            )
+                            new_events.append(ev)
+                        else:
+                            delta_sz = abs(cur["szi"]) - abs(old["szi"])
+                            pct = (abs(delta_sz) / abs(old["szi"])) * 100.0 if abs(old["szi"]) > 0 else 0.0
+                            delta_usd = abs(cur["notional_usd"] - old.get("notional_usd", 0))
+                            if pct >= min_pct or delta_usd >= min_usd:
+                                ev = self.db.insert_wallet_event(
+                                    {
+                                        "ts_ms": now_ms,
+                                        "wallet_id": w["id"],
+                                        "wallet_label": w["label"],
+                                        "linked_handle": w["linked_handle"],
+                                        "confirmed": bool(w["confirmed"]),
+                                        "coin": coin,
+                                        "event_type": "size_increase" if delta_sz > 0 else "size_decrease",
+                                        "side": "Long" if cur["szi"] > 0 else "Short",
+                                        "details": {
+                                            "previous": old,
+                                            "current": cur,
+                                            "change_pct": round(pct, 1),
+                                            "delta_usd": round(delta_usd, 2),
+                                        },
+                                    }
+                                )
+                                new_events.append(ev)
+
+            self.db.update_wallet_snapshot(w["id"], {"positions": cur_positions})
+
+        return new_events
+
+    def get_wallet_alerts(self, *, mark_seen: bool = True, refresh_now: bool = False) -> dict[str, Any]:
+        if refresh_now:
+            self.poll_tracked_wallets()
+        events = self.db.list_wallet_events(unseen_only=True, limit=30)
+        if mark_seen and events:
+            self.db.mark_wallet_events_seen([e["id"] for e in events])
+        return {"alerts": events, "count": len(events)}
+
+    # --- Journal Auto-Sync & Scoreboard ---
+
+    def sync_journal(self) -> dict[str, Any]:
+        wallet = self.db.get_user_wallet()
+        address = str(wallet.get("address") or "").strip()
+        if not address:
+            return {"synced_count": 0, "newly_added_count": 0, "newly_added": [], "unconfigured": True}
+        rules = self.db.get_rules()
+        start_ms = int(rules.get("journal_start_ts_ms") or 0)
+        # Fetch 14 days earlier so open positions that started before v1 close cleanly with accurate entry avg
+        fetch_start = max(0, start_ms - 14 * 86400 * 1000)
+
+        fills = self.hl.get_user_fills_by_time(address, fetch_start)
+        funding = self.hl.get_user_funding(address, fetch_start)
+        rolled = rollup_closed_trades(
+            fills,
+            funding,
+            tz_name=self.settings.timezone_name,
+            min_end_ts_ms=start_ms,
+        )
+
+        # Match any recent surfaced signal on same coin/direction within 72h for auto-suggestion
+        recent_signals = self.db.list_signals(limit=80)
+        newly_added: list[dict[str, Any]] = []
+
+        for tr in rolled:
+            matched_credit = "Unassigned"
+            matched_cat = ""
+            matched_sig_id = None
+            for s in recent_signals:
+                if s["coin"].upper() == tr["coin"].upper() and s["side"].lower() == tr["direction"].lower():
+                    if s["sources"]:
+                        matched_credit = " + ".join(s["sources"])
+                    matched_cat = s.get("category") or ""
+                    matched_sig_id = s["id"]
+                    break
+
+            tr["credit"] = matched_credit
+            tr["category"] = matched_cat
+            tr["signal_id"] = matched_sig_id
+            row, created = self.db.upsert_trade(tr)
+            if created:
+                newly_added.append(row)
+
+        return {
+            "synced_count": len(rolled),
+            "newly_added_count": len(newly_added),
+            "newly_added": newly_added,
+        }
+
+    def tag_trade(self, trade_id: int, patch: dict[str, Any]) -> dict[str, Any]:
+        if "category" in patch and patch["category"] and patch["category"] not in (*CATEGORIES, "Self", ""):
+            raise ValidationError(f"Invalid category: {patch['category']}")
+        if "execution_tag" in patch and patch["execution_tag"] not in EXECUTION_TAGS:
+            raise ValidationError(f"Invalid execution_tag: {patch['execution_tag']}")
+        try:
+            return self.db.update_trade(int(trade_id), patch)
+        except KeyError as e:
+            raise NotFoundError(str(e)) from e
+
+    def get_scoreboard(self) -> dict[str, Any]:
+        trades = self.db.list_trades(limit=1000)
+        accounts = self.db.list_x_accounts()
+        tier_map = self.db.get_token_tier_map()
+
+        wins = [t for t in trades if float(t["net_ex_funding"]) > 0]
+        losses = [t for t in trades if float(t["net_ex_funding"]) < 0]
+        total_ex = round(sum(float(t["net_ex_funding"]) for t in trades), 2)
+        total_fund = round(sum(float(t["funding"]) for t in trades), 2)
+        total_incl = round(sum(float(t["net_incl_funding"]) for t in trades), 2)
+        win_rate = round((len(wins) / len(trades)) * 100.0, 1) if trades else 0.0
+
+        biggest_win = max(trades, key=lambda t: float(t["net_ex_funding"]), default=None)
+        biggest_loss = min(trades, key=lambda t: float(t["net_ex_funding"]), default=None)
+
+        # P&L by Coin
+        by_coin: dict[str, dict[str, Any]] = {}
+        for t in trades:
+            c = t["coin"]
+            entry = by_coin.setdefault(
+                c,
+                {
+                    "coin": c,
+                    "tier": (tier_map.get(c.upper()) or {}).get("tier", "unranked"),
+                    "trades": 0,
+                    "wins": 0,
+                    "net_ex_funding": 0.0,
+                    "funding": 0.0,
+                    "net_incl_funding": 0.0,
+                },
+            )
+            entry["trades"] += 1
+            if float(t["net_ex_funding"]) > 0:
+                entry["wins"] += 1
+            entry["net_ex_funding"] = round(entry["net_ex_funding"] + float(t["net_ex_funding"]), 2)
+            entry["funding"] = round(entry["funding"] + float(t["funding"]), 2)
+            entry["net_incl_funding"] = round(entry["net_incl_funding"] + float(t["net_incl_funding"]), 2)
+        for v in by_coin.values():
+            v["win_rate"] = round((v["wins"] / v["trades"]) * 100.0, 1) if v["trades"] else 0.0
+        pnl_by_coin = sorted(by_coin.values(), key=lambda x: x["net_incl_funding"], reverse=True)
+
+        # P&L by X Account (personal priority order + credited P&L of trades taken)
+        handle_lookup: dict[str, str] = {}
+        for a in accounts:
+            handle_lookup[a["handle"].lower()] = a["handle"]
+            handle_lookup[a["display_name"].lower()] = a["handle"]
+
+        credit_stats: dict[str, dict[str, Any]] = {}
+        for t in trades:
+            raw_credit = str(t.get("credit") or "Unassigned").strip() or "Unassigned"
+            parts = [p.strip() for p in raw_credit.split("+") if p.strip()]
+            for p in parts:
+                canonical = handle_lookup.get(p.lower(), p)
+                st = credit_stats.setdefault(
+                    canonical, {"credit": canonical, "trades": 0, "wins": 0, "pnl_ex": 0.0, "pnl_incl": 0.0}
+                )
+                st["trades"] += 1
+                if float(t["net_ex_funding"]) > 0:
+                    st["wins"] += 1
+                st["pnl_ex"] = round(st["pnl_ex"] + float(t["net_ex_funding"]), 2)
+                st["pnl_incl"] = round(st["pnl_incl"] + float(t["net_incl_funding"]), 2)
+
+        account_scoreboard: list[dict[str, Any]] = []
+        seen_handles: set[str] = set()
+        for a in accounts:
+            h = a["handle"]
+            seen_handles.add(h)
+            st = credit_stats.get(h, {"trades": 0, "wins": 0, "pnl_ex": 0.0, "pnl_incl": 0.0})
+            account_scoreboard.append(
+                {
+                    "id": a["id"],
+                    "rank": a["rank"],
+                    "handle": h,
+                    "display_name": a["display_name"],
+                    "category": a["category"],
+                    "active": bool(a["active"]),
+                    "trades_credited": st["trades"],
+                    "wins": st["wins"],
+                    "win_rate": round((st["wins"] / st["trades"]) * 100.0, 1) if st["trades"] else 0.0,
+                    "credited_pnl": st["pnl_incl"],
+                    "credited_pnl_ex_funding": st["pnl_ex"],
+                    "notes": a["notes"],
+                }
+            )
+        extra_credits = [
+            {
+                "credit": k,
+                "trades_credited": v["trades"],
+                "wins": v["wins"],
+                "win_rate": round((v["wins"] / v["trades"]) * 100.0, 1) if v["trades"] else 0.0,
+                "credited_pnl": v["pnl_incl"],
+            }
+            for k, v in credit_stats.items()
+            if k not in seen_handles
+        ]
+
+        # P&L by Execution Tag
+        by_tag: dict[str, dict[str, Any]] = {}
+        for t in trades:
+            tag = str(t.get("execution_tag") or "Untagged").strip() or "Untagged"
+            e = by_tag.setdefault(tag, {"tag": tag, "trades": 0, "wins": 0, "net_incl_funding": 0.0})
+            e["trades"] += 1
+            if float(t["net_ex_funding"]) > 0:
+                e["wins"] += 1
+            e["net_incl_funding"] = round(e["net_incl_funding"] + float(t["net_incl_funding"]), 2)
+        pnl_by_tag = sorted(by_tag.values(), key=lambda x: x["net_incl_funding"], reverse=True)
+
+        return {
+            "totals": {
+                "closed_trades": len(trades),
+                "wins": len(wins),
+                "losses": len(losses),
+                "win_rate_pct": win_rate,
+                "net_ex_funding": total_ex,
+                "funding": total_fund,
+                "net_incl_funding": total_incl,
+                "biggest_win": (
+                    f"{biggest_win['coin']} {biggest_win['direction']} +${biggest_win['net_ex_funding']:.2f}"
+                    if biggest_win and float(biggest_win["net_ex_funding"]) > 0
+                    else None
+                ),
+                "biggest_loss": (
+                    f"{biggest_loss['coin']} {biggest_loss['direction']} ${biggest_loss['net_ex_funding']:.2f}"
+                    if biggest_loss and float(biggest_loss["net_ex_funding"]) < 0
+                    else None
+                ),
+            },
+            "accounts": account_scoreboard,
+            "other_credits": extra_credits,
+            "pnl_by_coin": pnl_by_coin,
+            "pnl_by_tag": pnl_by_tag,
+            "trades": trades,
+        }
+
+    # --- Dashboard Aggregate Payload (UI) ---
+
+    def get_dashboard_payload(self, *, refresh_live: bool = True) -> dict[str, Any]:
+        live_book = None
+        live_error = None
+        if refresh_live:
+            try:
+                live_book = self.get_live_book()
+            except Exception as e:
+                live_error = str(e)
+        return {
+            "wallet": self.db.get_user_wallet(),
+            "rules": self.db.get_rules(),
+            "x_accounts": self.db.list_x_accounts(),
+            "tracked_wallets": self.db.list_tracked_wallets(),
+            "token_tiers": self.db.list_token_tiers(),
+            "signals": self.db.list_signals(limit=40),
+            "wallet_events": self.db.list_wallet_events(unseen_only=False, limit=25),
+            "scoreboard": self.get_scoreboard(),
+            "live_book": live_book,
+            "live_error": live_error,
+            "categories": list(CATEGORIES),
+            "token_tier_options": list(TOKEN_TIERS),
+            "execution_tags": list(EXECUTION_TAGS),
+        }
