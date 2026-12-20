@@ -40,6 +40,10 @@ class Settings:
     scheduler_enabled: bool
     oi_poll_minutes: int
     sync_poll_minutes: int
+    scan_webhook_url: str = ""
+    scan_webhook_secret: str = ""
+    journal_webhook_url: str = ""
+    journal_webhook_secret: str = ""
     hl_api_url: str = "https://api.hyperliquid.xyz/info"
 
     @property
@@ -65,5 +69,9 @@ class Settings:
             scheduler_enabled=_env_bool("PERPDESK_SCHEDULER_ENABLED", True),
             oi_poll_minutes=max(5, _env_int("PERPDESK_OI_POLL_MINUTES", 15)),
             sync_poll_minutes=max(5, _env_int("PERPDESK_SYNC_POLL_MINUTES", 30)),
+            scan_webhook_url=os.environ.get("PERPDESK_SCAN_WEBHOOK_URL", "").strip(),
+            scan_webhook_secret=os.environ.get("PERPDESK_SCAN_WEBHOOK_SECRET", "").strip(),
+            journal_webhook_url=os.environ.get("PERPDESK_JOURNAL_WEBHOOK_URL", "").strip(),
+            journal_webhook_secret=os.environ.get("PERPDESK_JOURNAL_WEBHOOK_SECRET", "").strip(),
             hl_api_url=os.environ.get("PERPDESK_HL_API_URL", "https://api.hyperliquid.xyz/info").strip(),
         )

@@ -11,6 +11,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 from perpdesk.analytics import (
     analyze_l2_book,
     analyze_timeframe,
@@ -19,6 +22,7 @@ from perpdesk.analytics import (
 )
 from perpdesk.config import Settings
 from perpdesk.db import DEFAULT_RULES, Database
+from perpdesk.scheduler import BackgroundScheduler, parse_hhmm_list
 from perpdesk.server import PerpDeskHTTPServer
 from perpdesk.service import PerpDeskService
 
@@ -316,6 +320,71 @@ class PerpDeskTests(unittest.TestCase):
         with_candles = self.service.get_chart_and_liquidity("BTC", side="long", include_candles=True)
         self.assertIn("chart_series", with_candles)
         self.assertGreater(len(with_candles["chart_series"]["4h"]), 20)
+
+    def test_webhook_push_scheduling_and_pause_guard(self) -> None:
+        self.assertEqual(parse_hhmm_list("7:00, 11:00, 16:00, 20:00, bad"), ["07:00", "11:00", "16:00", "20:00"])
+
+        captured: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+        class FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"success":true}'
+
+        def fake_opener(req, timeout=30):
+            hdrs = {k.lower(): v for k, v in req.header_items()}
+            captured.append((req.full_url, hdrs, json.loads(req.data.decode("utf-8"))))
+            return FakeResp()
+
+        wh_settings = Settings(
+            host="127.0.0.1",
+            port=0,
+            timezone_name="America/New_York",
+            data_dir=Path(self.td.name),
+            db_path=self.db_path,
+            backup_dir=Path(self.td.name) / "backups",
+            api_token="tok",
+            block_ui_on_funnel=True,
+            wallet_address="0x1111111111111111111111111111111111111111",
+            wallet_label="test-wallet",
+            scheduler_enabled=False,
+            oi_poll_minutes=15,
+            sync_poll_minutes=30,
+            scan_webhook_url="https://example.invalid/scan",
+            scan_webhook_secret="scan-sec-123",
+            journal_webhook_url="https://example.invalid/journal",
+            journal_webhook_secret="jour-sec-456",
+        )
+        svc = PerpDeskService(self.db, self.hl, wh_settings)
+
+        # Manual scan push sends Bearer + HMAC signature
+        res = svc.trigger_scan_webhook(slot="07:00", opener=fake_opener)
+        self.assertTrue(res["sent"])
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0][1]["authorization"], "Bearer scan-sec-123")
+        self.assertIn("x-perpdesk-signature", captured[0][1])
+        self.assertEqual(captured[0][2]["event"], "perpdesk_signal_scan")
+
+        # Manual pause skips scheduled push (zero waste)
+        self.db.update_rules({"manual_pause": True})
+        skipped = svc.trigger_scan_webhook(slot="11:00", force=False, opener=fake_opener)
+        self.assertFalse(skipped["sent"])
+        self.assertTrue(skipped["skipped"])
+        self.assertEqual(len(captured), 1)
+
+        # Scheduler dedupes per day + HH:MM
+        self.db.update_rules({"manual_pause": False, "scan_times_et": "07:00, 11:00"})
+        sched = BackgroundScheduler(svc, wh_settings)
+        # Monkeypatch trigger_scan_webhook to use fake_opener
+        orig = svc.trigger_scan_webhook
+        svc.trigger_scan_webhook = lambda **kw: orig(opener=fake_opener, **kw)
+        tz = ZoneInfo("America/New_York")
+        t1 = datetime(2026, 12, 21, 11, 0, tzinfo=tz)
+        out1 = sched.check_scheduled_webhooks(t1)
+        out2 = sched.check_scheduled_webhooks(t1)
+        self.assertEqual(len(out1), 1)
+        self.assertEqual(len(out2), 0)  # deduped!
 
     def test_fill_rollup_and_scoreboard(self) -> None:
         # Set journal_start_ts_ms to 0 for test fills

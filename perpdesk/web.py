@@ -783,6 +783,15 @@ function renderTokens() {
 function renderRules() {
   const r = STATE.rules;
   const w = STATE.wallet || {label:'main-wallet', address:'', dexes:['','xyz','io']};
+  const wh = STATE.webhooks || {};
+  const fmtWh = (ok, last) => {
+    if (!ok) return '<span class="pill amber">Not Configured (.env)</span>';
+    if (!last) return '<span class="pill green">Connected</span> <span class="muted">awaiting first push</span>';
+    if (last.skipped) return `<span class="pill green">Connected</span> <span class="muted">Last (${esc(last.at)}): skipped (${esc(last.reason)})</span>`;
+    return last.sent
+      ? `<span class="pill green">Connected</span> <span class="muted">Last (${esc(last.at)}): HTTP ${esc(last.status)}</span>`
+      : `<span class="pill red">Push Failed</span> <span class="muted">${esc(last.at)}: ${esc(last.error || last.reason || '')}</span>`;
+  };
   document.getElementById('rules-form').innerHTML = `
     <div class="rule-card">
       <h3>Hyperliquid Account (Read-Only)</h3>
@@ -791,11 +800,18 @@ function renderRules() {
       <div class="muted" style="font-size:11px;margin-top:8px">Read-only Hyperliquid Info API only. Perp Desk never stores private keys or places orders.</div>
       <button style="margin-top:10px" onclick="saveWalletSettings()">Save Wallet</button>
       <hr style="border:0;border-top:1px solid var(--border);margin:12px 0">
-      <h3 style="margin-bottom:8px">Scan Schedule (7 Days / Week)</h3>
+      <h3 style="margin-bottom:8px">Push Schedule to Grok (7 Days / Week)</h3>
       <div class="field"><label>Daily Signal Scan Times (ET, 24h comma-separated)</label><input id="r-scan-times" value="${esc(r.scan_times_et || '07:00, 11:00, 16:00, 20:00')}" placeholder="07:00, 11:00, 16:00, 20:00"></div>
       <div class="field" style="margin-top:8px"><label>Daily Journal Sync Time (ET)</label><input id="r-journal-time" value="${esc(r.journal_sync_time_et || '06:30')}" placeholder="06:30"></div>
-      <div class="muted" style="font-size:11px;margin-top:6px">Save Rules, then click below to sync Grok's cron routine to your updated times.</div>
-      <button style="margin-top:8px" onclick="copySchedulePrompt()">Copy Grok Schedule Update</button>
+      <div style="margin-top:8px;font-size:11.5px;line-height:1.8">
+        <div><strong>Scan Push:</strong> ${fmtWh(wh.scan_configured, wh.last_scan)}</div>
+        <div><strong>Journal Push:</strong> ${fmtWh(wh.journal_configured, wh.last_journal)}</div>
+      </div>
+      <div class="muted" style="font-size:11px;margin-top:4px">pi-server pushes signed webhooks to Grok automatically at these exact times (skipped when paused).</div>
+      <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+        <button onclick="pushWebhookNow('scan')" ${wh.scan_configured?'':'disabled'}>Push Scan Now</button>
+        <button onclick="pushWebhookNow('journal')" ${wh.journal_configured?'':'disabled'}>Push Journal Now</button>
+      </div>
     </div>
 
     <div class="rule-card">
@@ -1367,15 +1383,15 @@ async function saveRules() {
   } catch (e) { toast('Error: ' + e.message); }
 }
 
-function copySchedulePrompt() {
-  const scans = document.getElementById('r-scan-times').value.trim() || '07:00, 11:00, 16:00, 20:00';
-  const jtime = document.getElementById('r-journal-time').value.trim() || '06:30';
-  const txt = `Update my Perp signal scan schedule to run 7 days a week (Mon–Sun, including weekends) at these ET times: ${scans} (delete any separate weekend routine so there is just one daily signal routine). Keep the daily journal sync routine at ${jtime} ET daily (with weekly scoreboard on Sundays).`;
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(txt).then(() => toast('Copied Grok schedule update prompt!')).catch(() => prompt('Copy this into Grok chat:', txt));
-  } else {
-    prompt('Copy this into Grok chat:', txt);
-  }
+async function pushWebhookNow(kind) {
+  const path = kind === 'scan' ? '/webhooks/trigger-scan' : '/webhooks/trigger-journal';
+  try {
+    toast('Pushing ' + kind + ' webhook to Grok...');
+    const res = await api(path, {method:'POST', body:JSON.stringify({force:true})});
+    if (res.sent) toast(`Pushed ${kind} to Grok (HTTP ${res.status})`);
+    else toast(`Push ${kind}: ${res.error || res.reason || 'not sent'}`);
+    await loadDashboard(false);
+  } catch (e) { toast('Push error: ' + e.message); }
 }
 
 loadDashboard(true);

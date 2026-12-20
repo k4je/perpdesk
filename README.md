@@ -66,7 +66,7 @@ flowchart LR
     Funnel["Tailscale Funnel\n/mcp & /api/* + Bearer Token"]
     MCP["Streamable HTTP MCP Server (9 Tools)"]
     Engine["TA, L2 Liquidity, OI & 1R Sizing Engine"]
-    Sched["Background Scheduler\n15m OI · 30m Wallet & Journal Sync · 3 AM Backup"]
+    Sched["Background Scheduler\n15m OI · 30m Sync · Live UI Push Webhooks · 3 AM Backup"]
     DB["SQLite WAL (/data/perpdesk.db)"]
     Funnel <--> MCP
     MCP <--> Engine
@@ -80,6 +80,7 @@ flowchart LR
   User <--> UI
   User <--> Grok
   Grok <-->|"Native Remote MCP (Bearer)"| Funnel
+  Sched -->|"Signed Push Webhooks (Scan & Journal)"| Grok
   Engine <--> HL
   Sched <--> HL
 ```
@@ -90,10 +91,10 @@ flowchart LR
 
 ### 5-Tab Self-Hosted Web Dashboard
 1. **Journal & Scoreboard:** Live whole-account valuation (`spot USDC + spot HYPE at mid`, excluding `MAX`), live open positions & stops/funding, X Account Scoreboard (sortable by personal priority rank or credited P&L), P&L by Coin, P&L by Execution Tag, and editable Closed Trades table.
-2. **Signals & Live TA:** Surfaced signal log, natively polled tracked-wallet deltas, and an interactive **Live Chart & L2 Order Book Scanner** for any main/`xyz:`/`io:` ticker.
+2. **Signals & Live TA:** Surfaced signal log, natively polled tracked-wallet deltas, and an interactive **Live Candlestick Chart & L2 Order Book Scanner** (zero-CDN inline SVG chart with 1H/4H/1D switcher, EMA 20/50, Swing S/R levels, toggleable L2 Bid/Ask walls, and hover OHLC readouts) for any main/`xyz:`/`io:` ticker.
 3. **X Accounts & Wallets:** Add, edit, mute, delete, and reorder X accounts across **`Market`**, **`Technical Setups`**, and **`Macro Analysis`**, plus manage tracked Hyperliquid wallets (`perp` and `stake`).
 4. **Token Tier List:** Organize tokens into **Top Favorites (Long Bias)**, **Neutral**, and **Least Favorite (Short Candidates)**.
-5. **Rules & Risk:** Live controls for `%` account risk sizing, max open positions, **2-tranche scaled averaging** (`60/40` starter + add-lower staying inside total `1R` risk), chart-anchored TP1/TP2 defaults, 1h ATR stop floor, **Liquidity & Spread Gate**, off-hours `xyz:` warnings, and tilt/cooldown notices.
+5. **Rules & Risk:** Live controls for `%` account risk sizing, **Preferred Max Leverage** (`min(HL maxLeverage, cap)`, default `10x`), max open positions, **2-tranche scaled averaging** (`60/40` starter + add-lower staying inside total `1R` risk), chart-anchored TP1/TP2 defaults, 1h ATR stop floor, **Liquidity & Spread Gate**, off-hours `xyz:` warnings, tilt/cooldown notices, and **7-day dashboard-driven Push Schedule** (with **Push Scan Now** / **Push Journal Now** triggers — never talk to Grok about schedules again).
 
 ### 9 Native Streamable HTTP MCP Tools
 | Tool | Purpose |

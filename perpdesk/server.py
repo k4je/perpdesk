@@ -370,6 +370,21 @@ class PerpDeskRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, s.db.update_signal_status(sid, status))
             return
 
+        # Webhook Status & Manual Triggers
+        if path == "/api/webhooks/status" and method == "GET":
+            self._send_json(200, s.get_webhook_status())
+            return
+
+        if path == "/api/webhooks/trigger-scan" and method == "POST":
+            body = self._read_json_body()
+            self._send_json(200, s.trigger_scan_webhook(slot="manual", force=bool(body.get("force", True))))
+            return
+
+        if path == "/api/webhooks/trigger-journal" and method == "POST":
+            body = self._read_json_body()
+            self._send_json(200, s.trigger_journal_webhook(slot="manual", force=bool(body.get("force", True))))
+            return
+
         # Journal Sync & Trades
         if path == "/api/journal/sync" and method == "POST":
             self._send_json(200, s.sync_journal())

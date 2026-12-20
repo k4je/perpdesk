@@ -19,6 +19,7 @@ from perpdesk.analytics import (
 from perpdesk.config import Settings
 from perpdesk.db import CATEGORIES, EXECUTION_TAGS, TOKEN_TIERS, Database
 from perpdesk.hyperliquid import HyperliquidClient, HyperliquidError, parse_coin_dex
+from perpdesk.webhooks import post_webhook
 
 log = logging.getLogger("perpdesk.service")
 
@@ -1078,6 +1079,103 @@ class PerpDeskService:
             "trades": trades,
         }
 
+    # --- Webhook Push Triggers (pi-server -> Grok Bot) ---
+
+    def get_webhook_status(self) -> dict[str, Any]:
+        saved = self.db.get_setting("webhook_status", {}) or {}
+        return {
+            "scan_configured": bool(self.settings.scan_webhook_url),
+            "journal_configured": bool(self.settings.journal_webhook_url),
+            "last_scan": saved.get("last_scan"),
+            "last_journal": saved.get("last_journal"),
+        }
+
+    def _record_webhook_result(self, kind: str, result: dict[str, Any]) -> None:
+        saved = self.db.get_setting("webhook_status", {}) or {}
+        saved[kind] = {
+            "at": datetime.now(self.settings.tz).strftime("%Y-%m-%d %H:%M ET"),
+            **result,
+        }
+        self.db.set_setting("webhook_status", saved)
+
+    def trigger_scan_webhook(self, *, slot: str = "manual", force: bool = False, opener: Any = None) -> dict[str, Any]:
+        url = self.settings.scan_webhook_url
+        if not url:
+            res = {"sent": False, "slot": slot, "reason": "PERPDESK_SCAN_WEBHOOK_URL not configured in .env"}
+            self._record_webhook_result("last_scan", res)
+            return res
+
+        # Refresh wallet alerts + live scan config before waking Grok
+        try:
+            self.poll_tracked_wallets()
+        except Exception as e:
+            log.warning("Pre-webhook wallet poll warning: %s", e)
+
+        cfg = self.get_scan_config(include_live_book=True)
+        if cfg.get("halted") and not force:
+            res = {"sent": False, "slot": slot, "skipped": True, "reason": "halted_or_paused"}
+            self._record_webhook_result("last_scan", res)
+            return res
+
+        alerts = self.get_wallet_alerts(mark_seen=True, refresh_now=False)
+        payload = {
+            "event": "perpdesk_signal_scan",
+            "slot_et": slot,
+            "triggered_at_et": datetime.now(self.settings.tz).strftime("%Y-%m-%d %H:%M ET"),
+            "scan_config": cfg,
+            "wallet_alerts": alerts["alerts"],
+        }
+        res = post_webhook(
+            url,
+            payload,
+            secret=self.settings.scan_webhook_secret,
+            opener=opener,
+        )
+        res["slot"] = slot
+        self._record_webhook_result("last_scan", res)
+        return res
+
+    def trigger_journal_webhook(self, *, slot: str = "manual", force: bool = False, opener: Any = None) -> dict[str, Any]:
+        url = self.settings.journal_webhook_url
+        if not url:
+            res = {"sent": False, "slot": slot, "reason": "PERPDESK_JOURNAL_WEBHOOK_URL not configured in .env"}
+            self._record_webhook_result("last_journal", res)
+            return res
+
+        sync_res = self.sync_journal()
+        now_et = datetime.now(self.settings.tz)
+        is_sunday = now_et.weekday() == 6
+        has_new = int(sync_res.get("newly_added_count") or 0) > 0
+
+        if not force and not has_new and not is_sunday:
+            res = {"sent": False, "slot": slot, "skipped": True, "reason": "no_new_closed_trades"}
+            self._record_webhook_result("last_journal", res)
+            return res
+
+        payload: dict[str, Any] = {
+            "event": "perpdesk_daily_journal",
+            "slot_et": slot,
+            "triggered_at_et": now_et.strftime("%Y-%m-%d %H:%M ET"),
+            "is_sunday_scoreboard": is_sunday or force,
+            "newly_added_count": sync_res.get("newly_added_count", 0),
+            "newly_added": sync_res.get("newly_added", []),
+        }
+        if is_sunday or force:
+            sb = self.get_scoreboard()
+            sb = dict(sb)
+            sb["trades"] = sb.get("trades", [])[:10]
+            payload["scoreboard"] = sb
+
+        res = post_webhook(
+            url,
+            payload,
+            secret=self.settings.journal_webhook_secret,
+            opener=opener,
+        )
+        res["slot"] = slot
+        self._record_webhook_result("last_journal", res)
+        return res
+
     # --- Dashboard Aggregate Payload (UI) ---
 
     def get_dashboard_payload(self, *, refresh_live: bool = True) -> dict[str, Any]:
@@ -1091,6 +1189,7 @@ class PerpDeskService:
         return {
             "wallet": self.db.get_user_wallet(),
             "rules": self.db.get_rules(),
+            "webhooks": self.get_webhook_status(),
             "x_accounts": self.db.list_x_accounts(),
             "tracked_wallets": self.db.list_tracked_wallets(),
             "token_tiers": self.db.list_token_tiers(),
