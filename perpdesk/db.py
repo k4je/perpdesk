@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -102,6 +103,40 @@ DEFAULT_TOKEN_TIERS: list[dict[str, Any]] = [
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def normalize_source_urls(data: dict[str, Any]) -> list[str]:
+    """Extract, sanitize, and deduplicate http(s) tweet/source URLs from a payload."""
+    raw_items: list[str] = []
+    for key in ("tweet_url", "source_url", "tweet_urls", "source_urls"):
+        val = data.get(key)
+        if not val:
+            continue
+        if isinstance(val, str):
+            raw_items.append(val)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                if isinstance(item, str):
+                    raw_items.append(item)
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        u = raw.strip()
+        if not u:
+            continue
+        low = u.lower()
+        if low.startswith(("x.com/", "twitter.com/", "www.x.com/", "www.twitter.com/", "mobile.twitter.com/")):
+            u = "https://" + u
+        parsed = urllib.parse.urlsplit(u)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            continue
+        if any(ch.isspace() for ch in u):
+            continue
+        if u not in seen:
+            seen.add(u)
+            cleaned.append(u)
+    return cleaned
 
 
 class Database:
@@ -212,6 +247,7 @@ class Database:
                         dex TEXT NOT NULL DEFAULT '',
                         side TEXT NOT NULL,
                         sources_json TEXT NOT NULL,
+                        source_urls_json TEXT NOT NULL DEFAULT '[]',
                         category TEXT NOT NULL DEFAULT '',
                         entry_style TEXT NOT NULL DEFAULT 'market',
                         entry_px REAL,
@@ -261,6 +297,9 @@ class Database:
                     CREATE INDEX IF NOT EXISTS idx_trades_end_ts ON trades(end_ts_ms DESC);
                     """
                 )
+                sig_cols = {r["name"] for r in conn.execute("PRAGMA table_info(signals)").fetchall()}
+                if "source_urls_json" not in sig_cols:
+                    conn.execute("ALTER TABLE signals ADD COLUMN source_urls_json TEXT NOT NULL DEFAULT '[]'")
                 conn.commit()
             finally:
                 conn.close()
@@ -801,17 +840,18 @@ class Database:
 
     def insert_signal(self, sig: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
+        source_urls = normalize_source_urls(sig)
         with self._lock:
             conn = self._connect()
             try:
                 cur = conn.execute(
                     """
                     INSERT INTO signals(
-                        created_at, coin, dex, side, sources_json, category,
+                        created_at, coin, dex, side, sources_json, source_urls_json, category,
                         entry_style, entry_px, add_px, stop_px, tp1_px, tp2_px,
                         recommended_size, planned_risk_usd, planned_risk_pct,
                         status, thesis, ta_summary, liquidity_json, warnings_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         now,
@@ -819,6 +859,7 @@ class Database:
                         str(sig.get("dex") or ""),
                         str(sig["side"]),
                         json.dumps(sig.get("sources") or []),
+                        json.dumps(source_urls),
                         str(sig.get("category") or ""),
                         str(sig.get("entry_style") or "market"),
                         sig.get("entry_px"),
@@ -851,10 +892,25 @@ class Database:
                 conn.close()
 
     def update_signal_status(self, signal_id: int, status: str) -> dict[str, Any]:
+        return self.update_signal(signal_id, {"status": status})
+
+    def update_signal(self, signal_id: int, patch: dict[str, Any]) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        if "status" in patch and patch["status"] is not None:
+            updates["status"] = str(patch["status"]).strip()
+        if any(k in patch for k in ("tweet_url", "source_url", "tweet_urls", "source_urls")):
+            updates["source_urls_json"] = json.dumps(normalize_source_urls(patch))
         with self._lock:
             conn = self._connect()
             try:
-                cur = conn.execute("UPDATE signals SET status=? WHERE id=?", (status, int(signal_id)))
+                if not updates:
+                    row = conn.execute("SELECT * FROM signals WHERE id=?", (int(signal_id),)).fetchone()
+                    if row is None:
+                        raise KeyError(f"Signal {signal_id} not found")
+                    return self._hydrate_signal(row)
+                sets = ", ".join(f"{k}=?" for k in updates)
+                vals = list(updates.values()) + [int(signal_id)]
+                cur = conn.execute(f"UPDATE signals SET {sets} WHERE id=?", vals)
                 conn.commit()
                 if cur.rowcount == 0:
                     raise KeyError(f"Signal {signal_id} not found")
@@ -866,6 +922,8 @@ class Database:
     def _hydrate_signal(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["sources"] = json.loads(d.pop("sources_json", "[]") or "[]")
+        d["source_urls"] = json.loads(d.pop("source_urls_json", "[]") or "[]")
+        d["tweet_url"] = d["source_urls"][0] if d["source_urls"] else ""
         d["liquidity"] = json.loads(d.pop("liquidity_json", "{}") or "{}")
         d["warnings"] = json.loads(d.pop("warnings_json", "[]") or "[]")
         return d

@@ -17,7 +17,7 @@ from perpdesk.analytics import (
     round_px,
 )
 from perpdesk.config import Settings
-from perpdesk.db import CATEGORIES, EXECUTION_TAGS, TOKEN_TIERS, Database
+from perpdesk.db import CATEGORIES, EXECUTION_TAGS, TOKEN_TIERS, Database, normalize_source_urls
 from perpdesk.hyperliquid import HyperliquidClient, HyperliquidError, parse_coin_dex
 from perpdesk.webhooks import post_webhook
 
@@ -357,6 +357,11 @@ class PerpDeskService:
                     "trade only when tied to a concrete catalyst + clean chart & liquidity structure."
                 ),
             },
+            "signal_logging_guidance": (
+                "Whenever calling calculate_trade_ticket or log_signal for an X-originated idea, always pass "
+                "tweet_url (the direct https://x.com/<handle>/status/<id> link) or source_urls so the user can "
+                "click straight to the tweet from the Perp Desk Surfaced Signals page."
+            ),
         }
 
     # --- Chart & Liquidity Brief (for AI Technical Analysis) ---
@@ -527,6 +532,7 @@ class PerpDeskService:
         sources = params.get("sources") or []
         if isinstance(sources, str):
             sources = [s.strip() for s in sources.split("+") if s.strip()]
+        source_urls = normalize_source_urls(params)
         category = str(params.get("category") or "Market").strip()
         entry_style = str(params.get("entry_style") or ("scaled_tranches" if add_px else "market")).strip()
         thesis = str(params.get("thesis") or "").strip()
@@ -636,6 +642,7 @@ class PerpDeskService:
                     "dex": dex,
                     "side": side,
                     "sources": sources,
+                    "source_urls": source_urls,
                     "category": category,
                     "entry_style": entry_style,
                     "entry_px": sizing["entry_px"],
@@ -666,6 +673,8 @@ class PerpDeskService:
             "side": side,
             "token_tier": tier_name,
             "sources": sources,
+            "source_urls": source_urls,
+            "tweet_url": source_urls[0] if source_urls else "",
             "category": category,
             "entry_style": entry_style,
             "account_value_usd": account_usd,

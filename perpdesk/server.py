@@ -364,10 +364,18 @@ class PerpDeskRequestHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/signals/") and method in ("PATCH", "PUT"):
             sid = int(path[len("/api/signals/"):])
             body = self._read_json_body()
-            status = str(body.get("status") or "").strip()
-            if status not in ("surfaced", "taken", "passed", "expired"):
-                raise ValidationError("status must be surfaced, taken, passed, or expired")
-            self._send_json(200, s.db.update_signal_status(sid, status))
+            patch: dict[str, Any] = {}
+            if "status" in body and body["status"] is not None:
+                status = str(body.get("status") or "").strip()
+                if status not in ("surfaced", "taken", "passed", "expired"):
+                    raise ValidationError("status must be surfaced, taken, passed, or expired")
+                patch["status"] = status
+            for k in ("tweet_url", "source_url", "tweet_urls", "source_urls"):
+                if k in body:
+                    patch[k] = body[k]
+            if not patch:
+                raise ValidationError("Provide status and/or tweet_url/source_urls to update")
+            self._send_json(200, s.db.update_signal(sid, patch))
             return
 
         # Webhook Status & Manual Triggers

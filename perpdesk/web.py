@@ -671,17 +671,68 @@ function renderJournal() {
   }
 }
 
+function signalTweetUrls(s) {
+  const urls = [];
+  const seen = new Set();
+  const add = u => {
+    const clean = String(u || '').trim();
+    if (!/^https?:\/\//i.test(clean) || seen.has(clean)) return;
+    seen.add(clean);
+    urls.push(clean);
+  };
+  for (const u of (s.source_urls || [])) add(u);
+  if (s.tweet_url) add(s.tweet_url);
+  if (!urls.length) {
+    const txt = `${s.thesis || ''} ${s.ta_summary || ''}`;
+    const matches = txt.match(/https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/[A-Za-z0-9_]+\/status\/\d+/gi) || [];
+    for (const m of matches) add(m);
+  }
+  return urls;
+}
+
+function renderSignalSources(s, knownHandles) {
+  const list = s.sources || [];
+  if (!list.length) return '--';
+  return list.map(src => {
+    const clean = String(src || '').trim().replace(/^@/, '');
+    if (clean && knownHandles.has(clean.toLowerCase())) {
+      return `<a href="https://x.com/${encodeURIComponent(clean)}" target="_blank" rel="noopener noreferrer" title="Open @${esc(clean)} on X">@${esc(clean)}</a>`;
+    }
+    return esc(src);
+  }).join(' + ');
+}
+
+function renderSignalTweetLinks(s) {
+  const urls = signalTweetUrls(s);
+  if (!urls.length) return '<span class="muted">--</span>';
+  if (urls.length === 1) {
+    return `<a class="pill blue" href="${esc(urls[0])}" target="_blank" rel="noopener noreferrer" title="${esc(urls[0])}" style="white-space:nowrap">Tweet ↗</a>`;
+  }
+  const handles = urls.map(u => {
+    const m = u.match(/(?:x|twitter)\.com\/([A-Za-z0-9_]+)\/status\//i);
+    return m ? m[1] : null;
+  });
+  const distinctHandles = new Set(handles.filter(Boolean).map(h => h.toLowerCase()));
+  const useHandles = handles.every(Boolean) && distinctHandles.size === urls.length;
+  return `<div style="display:flex;flex-wrap:wrap;gap:4px">` + urls.map((u, i) => {
+    const label = useHandles ? `@${handles[i]} ↗` : `Tweet ${i + 1} ↗`;
+    return `<a class="pill blue" href="${esc(u)}" target="_blank" rel="noopener noreferrer" title="${esc(u)}" style="white-space:nowrap">${esc(label)}</a>`;
+  }).join('') + `</div>`;
+}
+
 function renderSignals() {
   const sBox = document.getElementById('signals-box');
+  const knownHandles = new Set((STATE.x_accounts || []).map(a => String(a.handle || '').toLowerCase()).filter(Boolean));
   if (!STATE.signals.length) {
     sBox.innerHTML = '<div class="muted">No signals logged yet. When Grok evaluates ideas via Perp Desk MCP, they appear here.</div>';
   } else {
-    sBox.innerHTML = `<table><thead><tr><th>Time (UTC)</th><th>Coin</th><th>Side</th><th>Sources</th><th>Cat</th><th class="num">Entry / Add</th><th class="num">SL / TP1 / TP2</th><th>Liq</th><th>Status</th><th>TA / Thesis</th></tr></thead><tbody>` +
+    sBox.innerHTML = `<table><thead><tr><th>Time (UTC)</th><th>Coin</th><th>Side</th><th>Sources</th><th>Tweet</th><th>Cat</th><th class="num">Entry / Add</th><th class="num">SL / TP1 / TP2</th><th>Liq</th><th>Status</th><th>TA / Thesis</th></tr></thead><tbody>` +
       STATE.signals.map(s => `<tr>
         <td style="font-size:11px;white-space:nowrap">${esc(s.created_at.replace('T',' ').slice(0,16))}</td>
         <td><strong>${esc(s.coin)}</strong></td>
         <td><span class="pill ${s.side==='long'?'green':'red'}">${esc(s.side)}</span></td>
-        <td>${esc((s.sources||[]).join(' + ') || '--')}</td>
+        <td style="white-space:nowrap">${renderSignalSources(s, knownHandles)}</td>
+        <td>${renderSignalTweetLinks(s)}</td>
         <td>${catBadge(s.category)}</td>
         <td class="num">${s.entry_px ?? '--'}${s.add_px ? ' / ' + s.add_px : ''}</td>
         <td class="num">${s.stop_px ?? '--'} / ${s.tp1_px ?? '--'} / ${s.tp2_px ?? '--'}</td>

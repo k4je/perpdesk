@@ -46,7 +46,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Compute verified 1R position sizing (single entry OR 2-tranche scaled starter + add-lower entry), "
             "effective leverage vs Hyperliquid maxLeverage, L2 slippage & liquidity gate check, funding drag, "
-            "portfolio exposure check, and tilt notices — and log the surfaced setup to Perp Desk."
+            "portfolio exposure check, and tilt notices — and log the surfaced setup to Perp Desk. "
+            "Always pass tweet_url (or source_urls) for X-originated signals so the Surfaced Signals UI links directly to the tweet."
         ),
         "inputSchema": {
             "type": "object",
@@ -68,6 +69,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Originating X handle(s) or wallet label(s), e.g. ['example_momentum']",
                 },
+                "tweet_url": {
+                    "type": "string",
+                    "description": "Direct X/Twitter URL of the originating post (e.g. https://x.com/handle/status/1234567890) so the user can review it from Perp Desk.",
+                },
+                "source_urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of direct X/Twitter post URLs when multiple posts contributed to the signal.",
+                },
                 "category": {"type": "string", "enum": ["Market", "Technical Setups", "Macro Analysis"]},
                 "entry_style": {"type": "string", "enum": ["market", "scaled_tranches", "limit"]},
                 "thesis": {"type": "string", "description": "1-2 line summary of the signal (paraphrase any protected account)"},
@@ -79,13 +89,25 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "log_signal",
-        "description": "Log a passed or surfaced signal note to Perp Desk without recalculating sizing.",
+        "description": (
+            "Log a passed or surfaced signal note to Perp Desk without recalculating sizing. "
+            "Include tweet_url (or source_urls) for any X post so the user can click through from Surfaced Signals."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "coin": {"type": "string"},
                 "side": {"type": "string", "enum": ["long", "short"]},
                 "sources": {"type": "array", "items": {"type": "string"}},
+                "tweet_url": {
+                    "type": "string",
+                    "description": "Direct X/Twitter URL of the originating post (e.g. https://x.com/handle/status/1234567890).",
+                },
+                "source_urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of direct X/Twitter post URLs.",
+                },
                 "category": {"type": "string"},
                 "status": {"type": "string", "enum": ["surfaced", "passed"], "default": "passed"},
                 "thesis": {"type": "string"},

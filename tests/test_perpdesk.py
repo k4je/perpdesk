@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -518,6 +519,7 @@ class PerpDeskTests(unittest.TestCase):
                             "tp2_px": 760.0,
                             "conviction": "high",
                             "sources": ["example_momentum"],
+                            "tweet_url": "https://x.com/example_momentum/status/1234567890",
                             "category": "Market",
                         },
                     },
@@ -529,9 +531,117 @@ class PerpDeskTests(unittest.TestCase):
             self.assertAlmostEqual(tsc["account_value_usd"], 1000.0, places=2)
             self.assertIsNotNone(tsc["sizing"]["scaled_plan"])
             self.assertIsNotNone(tsc["signal_id"])
+            self.assertEqual(tsc["tweet_url"], "https://x.com/example_momentum/status/1234567890")
+            self.assertEqual(tsc["source_urls"], ["https://x.com/example_momentum/status/1234567890"])
+
+            # 6. log_signal persists normalized URLs and rejects unsafe schemes
+            logged = mcp_call(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "log_signal",
+                        "arguments": {
+                            "coin": "BTC",
+                            "side": "short",
+                            "sources": ["example_chartist"],
+                            "tweet_url": "x.com/example_chartist/status/999888777",
+                            "source_urls": [
+                                "javascript:alert(1)",
+                                "https://x.com/example_chartist/status/999888777",
+                                "https://x.com/example_macro/status/555444333",
+                            ],
+                            "status": "passed",
+                            "thesis": "Fading resistance pop",
+                        },
+                    },
+                }
+            )
+            self.assertFalse(logged["result"]["isError"])
+            lsc = logged["result"]["structuredContent"]
+            self.assertEqual(
+                lsc["source_urls"],
+                [
+                    "https://x.com/example_chartist/status/999888777",
+                    "https://x.com/example_macro/status/555444333",
+                ],
+            )
+            self.assertEqual(lsc["tweet_url"], "https://x.com/example_chartist/status/999888777")
+
+            # 7. PATCH /api/signals/<id> can backfill tweet_url without requiring status
+            patch_req = urllib.request.Request(
+                f"{base}/api/signals/{lsc['id']}",
+                data=json.dumps({"tweet_url": "https://x.com/example_chartist/status/111222333"}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer super-secret-test-token",
+                },
+                method="PATCH",
+            )
+            with urllib.request.urlopen(patch_req) as resp:
+                patched = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(patched["tweet_url"], "https://x.com/example_chartist/status/111222333")
+            self.assertEqual(patched["status"], "passed")
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_signals_source_urls_migration_on_legacy_db(self) -> None:
+        legacy_path = Path(self.td.name) / "legacy.db"
+        conn = sqlite3.connect(str(legacy_path))
+        try:
+            conn.execute(
+                """
+                CREATE TABLE signals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    coin TEXT NOT NULL,
+                    dex TEXT NOT NULL DEFAULT '',
+                    side TEXT NOT NULL,
+                    sources_json TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT '',
+                    entry_style TEXT NOT NULL DEFAULT 'market',
+                    entry_px REAL,
+                    add_px REAL,
+                    stop_px REAL,
+                    tp1_px REAL,
+                    tp2_px REAL,
+                    recommended_size REAL,
+                    planned_risk_usd REAL,
+                    planned_risk_pct REAL,
+                    status TEXT NOT NULL DEFAULT 'surfaced',
+                    thesis TEXT NOT NULL DEFAULT '',
+                    ta_summary TEXT NOT NULL DEFAULT '',
+                    liquidity_json TEXT NOT NULL DEFAULT '{}',
+                    warnings_json TEXT NOT NULL DEFAULT '[]'
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO signals(created_at, coin, side, sources_json, thesis) VALUES (?, ?, ?, ?, ?)",
+                ("2026-12-20T15:00:00Z", "BTC", "long", '["example_momentum"]', "Legacy row"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        migrated_db = Database(legacy_path)
+        sigs = migrated_db.list_signals()
+        self.assertEqual(len(sigs), 1)
+        self.assertEqual(sigs[0]["source_urls"], [])
+        self.assertEqual(sigs[0]["tweet_url"], "")
+
+        inserted = migrated_db.insert_signal(
+            {
+                "coin": "ETH",
+                "side": "long",
+                "sources": ["example_momentum"],
+                "tweet_url": "https://x.com/example_momentum/status/42",
+            }
+        )
+        self.assertEqual(inserted["tweet_url"], "https://x.com/example_momentum/status/42")
+        self.assertIn("signal_logging_guidance", self.service.get_scan_config(include_live_book=False))
 
 
 if __name__ == "__main__":
