@@ -790,6 +790,12 @@ function renderRules() {
       <div class="field" style="margin-top:8px"><label>Wallet Address (0x...)</label><input id="w-addr" value="${esc(w.address || '')}" placeholder="0x..."></div>
       <div class="muted" style="font-size:11px;margin-top:8px">Read-only Hyperliquid Info API only. Perp Desk never stores private keys or places orders.</div>
       <button style="margin-top:10px" onclick="saveWalletSettings()">Save Wallet</button>
+      <hr style="border:0;border-top:1px solid var(--border);margin:12px 0">
+      <h3 style="margin-bottom:8px">Scan Schedule (7 Days / Week)</h3>
+      <div class="field"><label>Daily Signal Scan Times (ET, 24h comma-separated)</label><input id="r-scan-times" value="${esc(r.scan_times_et || '07:00, 11:00, 16:00, 20:00')}" placeholder="07:00, 11:00, 16:00, 20:00"></div>
+      <div class="field" style="margin-top:8px"><label>Daily Journal Sync Time (ET)</label><input id="r-journal-time" value="${esc(r.journal_sync_time_et || '06:30')}" placeholder="06:30"></div>
+      <div class="muted" style="font-size:11px;margin-top:6px">Save Rules, then click below to sync Grok's cron routine to your updated times.</div>
+      <button style="margin-top:8px" onclick="copySchedulePrompt()">Copy Grok Schedule Update</button>
     </div>
 
     <div class="rule-card">
@@ -1351,12 +1357,25 @@ async function saveRules() {
     tilt_stopouts_24h: Number(document.getElementById('r-tilt-n').value),
     tilt_loss_24h_pct: Number(document.getElementById('r-tilt-pct').value),
     same_coin_cooldown_hours: Number(document.getElementById('r-cd-h').value),
+    scan_times_et: document.getElementById('r-scan-times').value.trim() || '07:00, 11:00, 16:00, 20:00',
+    journal_sync_time_et: document.getElementById('r-journal-time').value.trim() || '06:30',
   };
   try {
     await api('/rules', {method:'PUT', body:JSON.stringify(body)});
     toast('Saved Rules & Risk settings');
     await loadDashboard(false);
   } catch (e) { toast('Error: ' + e.message); }
+}
+
+function copySchedulePrompt() {
+  const scans = document.getElementById('r-scan-times').value.trim() || '07:00, 11:00, 16:00, 20:00';
+  const jtime = document.getElementById('r-journal-time').value.trim() || '06:30';
+  const txt = `Update my Perp signal scan schedule to run 7 days a week (Mon–Sun, including weekends) at these ET times: ${scans} (delete any separate weekend routine so there is just one daily signal routine). Keep the daily journal sync routine at ${jtime} ET daily (with weekly scoreboard on Sundays).`;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => toast('Copied Grok schedule update prompt!')).catch(() => prompt('Copy this into Grok chat:', txt));
+  } else {
+    prompt('Copy this into Grok chat:', txt);
+  }
 }
 
 loadDashboard(true);

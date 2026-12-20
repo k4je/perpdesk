@@ -51,6 +51,8 @@ DEFAULT_RULES: dict[str, Any] = {
     "tilt_loss_24h_pct": 5.0,
     "same_coin_cooldown_hours": 12,
     "manual_pause": False,
+    "scan_times_et": "07:00, 11:00, 16:00, 20:00",
+    "journal_sync_time_et": "06:30",
     "journal_start_ts_ms": 0,
 }
 

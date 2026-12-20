@@ -328,6 +328,8 @@ class PerpDeskService:
                 "max_spread_bps": rules["max_spread_bps"],
                 "min_depth_1pct_usd": rules["min_depth_1pct_usd"],
                 "warn_offhours_xyz": rules["warn_offhours_xyz"],
+                "scan_times_et": rules["scan_times_et"],
+                "journal_sync_time_et": rules["journal_sync_time_et"],
             },
             "live_book_summary": (
                 {
