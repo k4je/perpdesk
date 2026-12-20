@@ -819,8 +819,8 @@ function renderRules() {
       <div class="field"><label>Standard Risk %</label><input type="number" step="0.25" id="r-std-risk" value="${r.standard_risk_pct}"></div>
       <div class="field" style="margin-top:8px"><label>High-Conviction Risk %</label><input type="number" step="0.25" id="r-hi-risk" value="${r.high_conviction_risk_pct}"></div>
       <div class="field" style="margin-top:8px"><label>Hard Max Risk %</label><input type="number" step="0.25" id="r-max-risk" value="${r.max_risk_pct}"></div>
-      <div class="field" style="margin-top:8px"><label>Preferred Max Leverage (×)</label><input type="number" step="1" id="r-pref-lev" value="${r.preferred_max_leverage ?? 10}"></div>
-      <div class="muted" style="font-size:11px;margin-top:4px">Caps sizing at min(HL max leverage, this cap). Sizing is still driven by % risk &amp; stop distance.</div>
+      <div class="field" style="margin-top:8px"><label>Optional Max Leverage Cap (0 = HL Max)</label><input type="number" step="1" min="0" id="r-pref-lev" value="${r.preferred_max_leverage ?? 0}"></div>
+      <div class="muted" style="font-size:11px;margin-top:4px">Leave at 0 to allow up to Hyperliquid's max leverage per coin (sizing is driven by % risk &amp; stop distance, never forced to max lev).</div>
       <div class="field" style="margin-top:8px"><label>Max Open Positions</label><input type="number" step="1" id="r-max-pos" value="${r.max_open_positions}"></div>
       <div class="field" style="margin-top:8px"><label>Max Total Open Risk %</label><input type="number" step="0.5" id="r-max-open-risk" value="${r.max_open_risk_pct}"></div>
     </div>
@@ -1072,8 +1072,8 @@ async function runLiveChartScan() {
     const effLev = d.market.effective_max_leverage ?? d.market.max_leverage;
     const hlLev = d.market.max_leverage;
     const levText = effLev < hlLev
-      ? `Lev Cap ${effLev}x (HL ${hlLev}x)`
-      : `Max Lev ${effLev}x (HL ${hlLev}x)`;
+      ? `Custom Lev Cap ${effLev}x (HL ${hlLev}x)`
+      : `HL Max ${hlLev}x (1R Risk-Sized)`;
     out.innerHTML = `
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px">
         <strong style="font-size:16px">${esc(d.coin)}</strong>

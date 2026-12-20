@@ -445,7 +445,7 @@ class PerpDeskService:
         if side and side.lower() == "short" and crowding["crowding_signal"] == "crowded_short_squeeze_risk":
             warnings.append("Crowded short positioning (negative funding) — elevated short-squeeze risk.")
 
-        pref_max_lev = float(rules.get("preferred_max_leverage", 10.0))
+        pref_max_lev = float(rules.get("preferred_max_leverage") or 0.0)
         eff_max_lev = min(ctx["max_leverage"], pref_max_lev) if pref_max_lev > 0 else ctx["max_leverage"]
 
         out: dict[str, Any] = {

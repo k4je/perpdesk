@@ -291,12 +291,12 @@ class PerpDeskTests(unittest.TestCase):
         self.assertGreater(sp["combined_size"], sizing["recommended_size"])
 
     def test_preferred_max_leverage_cap_and_chart_candles(self) -> None:
-        # BTC allows 40x on HL, but preferred_max_leverage=10x must cap a super-tight stop at 10x!
-        tight = calculate_position_sizing(
+        # Default (preferred_max_leverage=0) allows full HL maxLeverage (40x on BTC, so 20x tight-stop sizing is NOT capped!)
+        tight_default = calculate_position_sizing(
             account_value_usd=1000.0,
             side="long",
             entry_px=50000.0,
-            stop_px=49950.0,  # 0.1% stop -> raw 2% risk would want 20x leverage
+            stop_px=49950.0,  # 0.1% stop -> raw 2% risk = 20x effective leverage
             tp1_px=50100.0,
             tp2_px=50200.0,
             add_px=None,
@@ -307,14 +307,35 @@ class PerpDeskTests(unittest.TestCase):
             atr_1h=200.0,
             rules=DEFAULT_RULES,
         )
-        self.assertEqual(tight["effective_max_leverage"], 10.0)
-        self.assertTrue(tight["capped_by_max_leverage"])
-        self.assertLessEqual(tight["effective_leverage"], 10.0)
+        self.assertEqual(tight_default["effective_max_leverage"], 40.0)
+        self.assertFalse(tight_default["capped_by_max_leverage"])
+        self.assertAlmostEqual(tight_default["effective_leverage"], 20.0, places=1)
+
+        # Optional custom cap (e.g. 15x) caps when explicitly set > 0
+        custom_rules = dict(DEFAULT_RULES, preferred_max_leverage=15.0)
+        tight_capped = calculate_position_sizing(
+            account_value_usd=1000.0,
+            side="long",
+            entry_px=50000.0,
+            stop_px=49950.0,
+            tp1_px=50100.0,
+            tp2_px=50200.0,
+            add_px=None,
+            risk_pct=2.0,
+            max_leverage=40.0,
+            sz_decimals=4,
+            funding_hourly=0.00001,
+            atr_1h=200.0,
+            rules=custom_rules,
+        )
+        self.assertEqual(tight_capped["effective_max_leverage"], 15.0)
+        self.assertTrue(tight_capped["capped_by_max_leverage"])
+        self.assertLessEqual(tight_capped["effective_leverage"], 15.0)
 
         # Chart brief: MCP stays lean (no candles), UI gets chart_series
         lean = self.service.get_chart_and_liquidity("BTC", side="long", include_candles=False)
         self.assertNotIn("chart_series", lean)
-        self.assertEqual(lean["market"]["effective_max_leverage"], 10.0)
+        self.assertEqual(lean["market"]["effective_max_leverage"], 40.0)
         self.assertEqual(lean["market"]["max_leverage"], 40.0)
 
         with_candles = self.service.get_chart_and_liquidity("BTC", side="long", include_candles=True)

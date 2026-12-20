@@ -29,7 +29,7 @@ DEFAULT_RULES: dict[str, Any] = {
     "standard_risk_pct": 2.0,
     "high_conviction_risk_pct": 3.0,
     "max_risk_pct": 4.0,
-    "preferred_max_leverage": 10.0,
+    "preferred_max_leverage": 0.0,
     "max_open_positions": 5,
     "max_open_risk_pct": 10.0,
     "allow_scaled_averaging": True,

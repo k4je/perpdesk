@@ -342,18 +342,21 @@ def calculate_position_sizing(
             f"Tight stop: distance {round_px(stop_dist)} is under {min_atr_mult}x 1h ATR ({round_px(atr_1h)}) — high wick risk."
         )
 
-    # Single entry sizing
-    pref_max_lev = float(rules.get("preferred_max_leverage", 10.0))
-    effective_max_lev = min(max(max_leverage, 1.0), max(pref_max_lev, 1.0)) if pref_max_lev > 0 else max(max_leverage, 1.0)
+    # Single entry sizing (0 = no custom cap; use Hyperliquid's live maxLeverage)
+    pref_max_lev = float(rules.get("preferred_max_leverage") or 0.0)
+    effective_max_lev = min(max(max_leverage, 1.0), pref_max_lev) if pref_max_lev > 0 else max(max_leverage, 1.0)
     raw_size = risk_usd / stop_dist if stop_dist > 0 else 0.0
     max_notional_allowed = account_value_usd * effective_max_lev
     capped_by_lev = False
     if raw_size * entry_px > max_notional_allowed * 0.98:
         raw_size = (max_notional_allowed * 0.98) / entry_px
         capped_by_lev = True
-        warnings.append(
-            f"Size capped at {effective_max_lev:g}x effective max leverage (HL allows {max_leverage:g}x; rule cap {pref_max_lev:g}x)."
-        )
+        if pref_max_lev > 0 and pref_max_lev < max_leverage:
+            warnings.append(
+                f"Size capped at {effective_max_lev:g}x custom max leverage (HL allows {max_leverage:g}x)."
+            )
+        else:
+            warnings.append(f"Size capped at Hyperliquid maxLeverage ({max_leverage:g}x).")
 
     size = round_sz(raw_size, sz_decimals)
     notional = round(size * entry_px, 2)
