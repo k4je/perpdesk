@@ -33,7 +33,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser = argparse.ArgumentParser(prog="perpdesk", description="Perp Desk control panel & MCP server")
     sub = parser.add_subparsers(dest="cmd")
-    sub.add_parser("serve", help="Run HTTP/MCP server and background scheduler")
+    serve_p = sub.add_parser("serve", help="Run HTTP/MCP server and background scheduler")
+    serve_p.add_argument(
+        "--allow-insecure-local",
+        action="store_true",
+        help="Allow starting without a strong PERPDESK_API_TOKEN (local dev only)",
+    )
     sub.add_parser("sync", help="Run one-shot journal & tracked wallet sync")
     sub.add_parser("oi", help="Run one-shot Hyperliquid OI snapshot")
     sub.add_parser("backup", help="Create compressed online SQLite backup")
@@ -67,6 +72,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cmd == "serve":
+        if not getattr(args, "allow_insecure_local", False) and (
+            not settings.api_token
+            or settings.api_token.startswith("change-me")
+            or len(settings.api_token) < 24
+        ):
+            logging.getLogger("perpdesk").error(
+                "Refusing to start: PERPDESK_API_TOKEN must be set to a strong random token (>= 24 chars). "
+                "Generate one with: python3 -c \"import secrets; print(secrets.token_urlsafe(32))\" "
+                "(or pass --allow-insecure-local for local development)."
+            )
+            return 2
         scheduler = BackgroundScheduler(service, settings)
         scheduler.start()
         httpd = PerpDeskHTTPServer((settings.host, settings.port), service, settings)

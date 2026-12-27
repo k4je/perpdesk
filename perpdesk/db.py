@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
+import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -12,6 +15,11 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+_ETH_ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
+_DEX_NAME_RE = re.compile(r"^[a-z0-9_]{0,16}$")
+_VALID_SIGNAL_STATUSES = ("surfaced", "taken", "passed", "expired")
+_VALID_ENTRY_STYLES = ("market", "scaled_tranches", "limit")
 
 CATEGORIES = ("Market", "Technical Setups", "Macro Analysis")
 TOKEN_TIERS = ("favorite", "neutral", "short_candidate")
@@ -105,6 +113,53 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _coerce_opt_float(val: Any, field: str) -> float | None:
+    """Validate and coerce an optional numeric field to a finite float."""
+    if val is None or val == "":
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"{field} must be a finite number")
+    try:
+        out = float(val)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"{field} must be a finite number") from e
+    if not math.isfinite(out):
+        raise ValueError(f"{field} must be a finite number")
+    return out
+
+
+def _coerce_rule_value(key: str, val: Any) -> Any:
+    """Validate and coerce a rule value against DEFAULT_RULES[key]'s type."""
+    default_val = DEFAULT_RULES[key]
+    if isinstance(default_val, bool):
+        if not isinstance(val, bool):
+            raise ValueError(f"Rule '{key}' must be a boolean")
+        return val
+    if isinstance(default_val, int):
+        if isinstance(val, bool):
+            raise ValueError(f"Rule '{key}' must be an integer")
+        if isinstance(val, int):
+            out = val
+        elif isinstance(val, float) and math.isfinite(val) and val.is_integer():
+            out = int(val)
+        else:
+            raise ValueError(f"Rule '{key}' must be an integer")
+        if out < 0:
+            raise ValueError(f"Rule '{key}' must be >= 0")
+        return out
+    if isinstance(default_val, float):
+        if isinstance(val, (bool, str)):
+            raise ValueError(f"Rule '{key}' must be a finite number")
+        try:
+            out_f = float(val)
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"Rule '{key}' must be a finite number") from e
+        if not math.isfinite(out_f) or out_f < 0:
+            raise ValueError(f"Rule '{key}' must be a finite number >= 0")
+        return out_f
+    return str(val).strip()[:200]
+
+
 def normalize_source_urls(data: dict[str, Any]) -> list[str]:
     """Extract, sanitize, and deduplicate http(s) tweet/source URLs from a payload."""
     raw_items: list[str] = []
@@ -154,7 +209,7 @@ class Database:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=15000")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
@@ -163,6 +218,7 @@ class Database:
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("PRAGMA journal_mode=WAL")
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS settings (
@@ -223,11 +279,13 @@ class Database:
                         max_leverage REAL
                     );
                     CREATE INDEX IF NOT EXISTS idx_oi_coin_ts ON oi_snapshots(coin, ts_ms);
+                    CREATE INDEX IF NOT EXISTS idx_oi_coin_nocase_ts ON oi_snapshots(coin COLLATE NOCASE, ts_ms);
+                    CREATE INDEX IF NOT EXISTS idx_oi_ts ON oi_snapshots(ts_ms);
 
                     CREATE TABLE IF NOT EXISTS wallet_events (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         ts_ms INTEGER NOT NULL,
-                        wallet_id INTEGER NOT NULL,
+                        wallet_id INTEGER REFERENCES tracked_wallets(id) ON DELETE SET NULL,
                         wallet_label TEXT NOT NULL,
                         linked_handle TEXT NOT NULL DEFAULT '',
                         confirmed INTEGER NOT NULL DEFAULT 0,
@@ -239,6 +297,7 @@ class Database:
                         created_at TEXT NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS idx_wallet_events_seen ON wallet_events(seen_by_grok, ts_ms);
+                    CREATE INDEX IF NOT EXISTS idx_wallet_events_ts ON wallet_events(ts_ms DESC);
 
                     CREATE TABLE IF NOT EXISTS signals (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -265,6 +324,7 @@ class Database:
                         warnings_json TEXT NOT NULL DEFAULT '[]'
                     );
                     CREATE INDEX IF NOT EXISTS idx_signals_created ON signals(created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_signals_status_id ON signals(status, id DESC);
 
                     CREATE TABLE IF NOT EXISTS trades (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -289,7 +349,7 @@ class Database:
                         credit TEXT NOT NULL DEFAULT 'Unassigned',
                         category TEXT NOT NULL DEFAULT '',
                         execution_tag TEXT NOT NULL DEFAULT '',
-                        signal_id INTEGER,
+                        signal_id INTEGER REFERENCES signals(id) ON DELETE SET NULL,
                         why_takeaway TEXT NOT NULL DEFAULT '',
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
@@ -297,12 +357,163 @@ class Database:
                     CREATE INDEX IF NOT EXISTS idx_trades_end_ts ON trades(end_ts_ms DESC);
                     """
                 )
-                sig_cols = {r["name"] for r in conn.execute("PRAGMA table_info(signals)").fetchall()}
-                if "source_urls_json" not in sig_cols:
-                    conn.execute("ALTER TABLE signals ADD COLUMN source_urls_json TEXT NOT NULL DEFAULT '[]'")
+                user_version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if user_version < 1:
+                    self._migrate_to_v1(conn)
                 conn.commit()
             finally:
                 conn.close()
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
+
+    def _migrate_to_v1(self, conn: sqlite3.Connection) -> None:
+        """Apply idempotent v1 schema migration (source_urls_json, real FKs, OI dedupe & indexes)."""
+        sig_cols = {r["name"] for r in conn.execute("PRAGMA table_info(signals)").fetchall()}
+        if "source_urls_json" not in sig_cols:
+            conn.execute("ALTER TABLE signals ADD COLUMN source_urls_json TEXT NOT NULL DEFAULT '[]'")
+        conn.commit()
+
+        we_sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='wallet_events'"
+        ).fetchone()
+        tr_sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='trades'"
+        ).fetchone()
+        rebuild_we = we_sql_row is not None and "REFERENCES" not in (we_sql_row["sql"] or "").upper()
+        rebuild_tr = tr_sql_row is not None and "REFERENCES" not in (tr_sql_row["sql"] or "").upper()
+
+        conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            if rebuild_we:
+                conn.execute(
+                    """
+                    CREATE TABLE wallet_events_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts_ms INTEGER NOT NULL,
+                        wallet_id INTEGER REFERENCES tracked_wallets(id) ON DELETE SET NULL,
+                        wallet_label TEXT NOT NULL,
+                        linked_handle TEXT NOT NULL DEFAULT '',
+                        confirmed INTEGER NOT NULL DEFAULT 0,
+                        coin TEXT NOT NULL,
+                        event_type TEXT NOT NULL,
+                        side TEXT NOT NULL DEFAULT '',
+                        details_json TEXT NOT NULL,
+                        seen_by_grok INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO wallet_events_new(
+                        id, ts_ms, wallet_id, wallet_label, linked_handle, confirmed,
+                        coin, event_type, side, details_json, seen_by_grok, created_at
+                    )
+                    SELECT
+                        id, ts_ms,
+                        CASE WHEN wallet_id IN (SELECT id FROM tracked_wallets) THEN wallet_id ELSE NULL END,
+                        wallet_label, linked_handle, confirmed,
+                        coin, event_type, side, details_json, seen_by_grok, created_at
+                    FROM wallet_events
+                    """
+                )
+                conn.execute("DROP TABLE wallet_events")
+                conn.execute("ALTER TABLE wallet_events_new RENAME TO wallet_events")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_wallet_events_seen ON wallet_events(seen_by_grok, ts_ms)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_wallet_events_ts ON wallet_events(ts_ms DESC)"
+                )
+
+            if rebuild_tr:
+                conn.execute(
+                    """
+                    CREATE TABLE trades_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        trade_key TEXT UNIQUE NOT NULL,
+                        coin TEXT NOT NULL,
+                        dex TEXT NOT NULL DEFAULT '',
+                        direction TEXT NOT NULL,
+                        start_ts_ms INTEGER NOT NULL,
+                        end_ts_ms INTEGER NOT NULL,
+                        start_et TEXT NOT NULL,
+                        end_et TEXT NOT NULL,
+                        entry_avg REAL NOT NULL,
+                        exit_avg REAL NOT NULL,
+                        max_size REAL NOT NULL,
+                        hold_hours REAL NOT NULL,
+                        net_ex_funding REAL NOT NULL,
+                        funding REAL NOT NULL,
+                        net_incl_funding REAL NOT NULL,
+                        fees REAL NOT NULL DEFAULT 0.0,
+                        entry_fills_count INTEGER NOT NULL DEFAULT 1,
+                        averaged_into_loss INTEGER NOT NULL DEFAULT 0,
+                        credit TEXT NOT NULL DEFAULT 'Unassigned',
+                        category TEXT NOT NULL DEFAULT '',
+                        execution_tag TEXT NOT NULL DEFAULT '',
+                        signal_id INTEGER REFERENCES signals(id) ON DELETE SET NULL,
+                        why_takeaway TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO trades_new(
+                        id, trade_key, coin, dex, direction, start_ts_ms, end_ts_ms,
+                        start_et, end_et, entry_avg, exit_avg, max_size, hold_hours,
+                        net_ex_funding, funding, net_incl_funding, fees,
+                        entry_fills_count, averaged_into_loss, credit, category,
+                        execution_tag, signal_id, why_takeaway, created_at, updated_at
+                    )
+                    SELECT
+                        id, trade_key, coin, dex, direction, start_ts_ms, end_ts_ms,
+                        start_et, end_et, entry_avg, exit_avg, max_size, hold_hours,
+                        net_ex_funding, funding, net_incl_funding, fees,
+                        entry_fills_count, averaged_into_loss, credit, category,
+                        execution_tag,
+                        CASE WHEN signal_id IN (SELECT id FROM signals) THEN signal_id ELSE NULL END,
+                        why_takeaway, created_at, updated_at
+                    FROM trades
+                    """
+                )
+                conn.execute("DROP TABLE trades")
+                conn.execute("ALTER TABLE trades_new RENAME TO trades")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_end_ts ON trades(end_ts_ms DESC)")
+
+            # Deduplicate OI snapshots before adding unique index
+            conn.execute(
+                """
+                DELETE FROM oi_snapshots
+                WHERE id NOT IN (
+                    SELECT MAX(id) FROM oi_snapshots GROUP BY UPPER(coin), ts_ms
+                )
+                """
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_oi_unique_coin_ts ON oi_snapshots(coin COLLATE NOCASE, ts_ms)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_oi_coin_nocase_ts ON oi_snapshots(coin COLLATE NOCASE, ts_ms)"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_oi_ts ON oi_snapshots(ts_ms)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_wallet_events_ts ON wallet_events(ts_ms DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_signals_status_id ON signals(status, id DESC)")
+            conn.execute("PRAGMA user_version = 1")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys=ON")
+
+        fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_errors:
+            raise RuntimeError(f"Foreign key check failed after v1 migration: {fk_errors}")
 
     def _seed_defaults(self) -> None:
         now = utc_now_iso()
@@ -419,6 +630,35 @@ class Database:
             finally:
                 conn.close()
 
+    def update_setting_dict(self, key: str, patch: dict[str, Any]) -> dict[str, Any]:
+        """Atomically read-merge-write a dict setting inside a single transaction."""
+        if not isinstance(patch, dict):
+            raise ValueError("patch must be an object")
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT value_json FROM settings WHERE key=?", (key,)).fetchone()
+                current = json.loads(row["value_json"]) if row is not None else {}
+                if not isinstance(current, dict):
+                    current = {}
+                current.update(patch)
+                conn.execute(
+                    """
+                    INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                    """,
+                    (key, json.dumps(current), now),
+                )
+                conn.commit()
+                return current
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
     def get_rules(self) -> dict[str, Any]:
         stored = self.get_setting("rules", {}) or {}
         merged = dict(DEFAULT_RULES)
@@ -426,12 +666,37 @@ class Database:
         return merged
 
     def update_rules(self, patch: dict[str, Any]) -> dict[str, Any]:
-        current = self.get_rules()
+        if not isinstance(patch, dict):
+            raise ValueError("Rules payload must be an object")
+        coerced: dict[str, Any] = {}
         for k, v in patch.items():
             if k in DEFAULT_RULES:
-                current[k] = v
-        self.set_setting("rules", current)
-        return current
+                coerced[k] = _coerce_rule_value(k, v)
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT value_json FROM settings WHERE key='rules'").fetchone()
+                stored = json.loads(row["value_json"]) if row is not None else {}
+                current = dict(DEFAULT_RULES)
+                if isinstance(stored, dict):
+                    current.update(stored)
+                current.update(coerced)
+                conn.execute(
+                    """
+                    INSERT INTO settings(key, value_json, updated_at) VALUES ('rules', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                    """,
+                    (json.dumps(current), now),
+                )
+                conn.commit()
+                return current
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def get_user_wallet(self) -> dict[str, Any]:
         return self.get_setting(
@@ -444,7 +709,21 @@ class Database:
         )
 
     def set_user_wallet(self, wallet: dict[str, Any]) -> dict[str, Any]:
-        return self.set_setting("user_wallet", wallet)
+        if not isinstance(wallet, dict):
+            raise ValueError("Wallet payload must be an object")
+        label = str(wallet.get("label") or "main-wallet").strip()[:64] or "main-wallet"
+        address = str(wallet.get("address") or "").strip().lower()
+        if address and not _ETH_ADDR_RE.match(address):
+            raise ValueError("address must be empty or a valid 42-char 0x hex address")
+        raw_dexes = wallet.get("dexes")
+        if raw_dexes is None:
+            dexes = ["", "xyz", "io"]
+        elif isinstance(raw_dexes, list) and all(isinstance(d, str) and _DEX_NAME_RE.match(d.strip().lower()) for d in raw_dexes):
+            dexes = [d.strip().lower() for d in raw_dexes]
+        else:
+            raise ValueError("dexes must be a list of valid dex identifiers")
+        normalized = {"label": label, "address": address, "dexes": dexes}
+        return self.set_setting("user_wallet", normalized)
 
     # --- X Accounts ---
 
@@ -514,6 +793,9 @@ class Database:
                 )
                 conn.commit()
                 return dict(conn.execute("SELECT * FROM x_accounts WHERE id=?", (cur.lastrowid,)).fetchone())
+            except sqlite3.IntegrityError as e:
+                conn.rollback()
+                raise ValueError(f"X account '@{handle}' already exists") from e
             finally:
                 conn.close()
 
@@ -537,13 +819,15 @@ class Database:
             conn = self._connect()
             try:
                 cur = conn.execute("DELETE FROM x_accounts WHERE id=?", (int(acc_id),))
-                conn.commit()
-                # Renumber ranks cleanly
+                # Renumber ranks cleanly in the same transaction
                 rows = conn.execute("SELECT id FROM x_accounts ORDER BY rank ASC, id ASC").fetchall()
                 for idx, r in enumerate(rows, start=1):
                     conn.execute("UPDATE x_accounts SET rank=? WHERE id=?", (idx, r["id"]))
                 conn.commit()
                 return cur.rowcount > 0
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
 
@@ -565,15 +849,19 @@ class Database:
         now = utc_now_iso()
         label = str(data.get("label") or "").strip()
         address = str(data.get("address") or "").strip().lower()
-        if not label or not address.startswith("0x") or len(address) != 42:
-            raise ValueError("Valid label and 42-char 0x Ethereum/Hyperliquid address are required")
+        if not label or not _ETH_ADDR_RE.match(address):
+            raise ValueError("Valid label and 42-char 0x hex Ethereum/Hyperliquid address are required")
         linked_handle = str(data.get("linked_handle") or "").strip().lstrip("@")
         confirmed = 1 if bool(data.get("confirmed", False)) else 0
         wallet_kind = str(data.get("wallet_kind") or "perp").strip().lower()
         if wallet_kind not in ("perp", "stake"):
             wallet_kind = "perp"
-        min_change_pct = float(data.get("min_change_pct") if data.get("min_change_pct") is not None else 25.0)
-        min_notional_usd = float(data.get("min_notional_usd") if data.get("min_notional_usd") is not None else 25000.0)
+        min_change_pct = _coerce_opt_float(data.get("min_change_pct"), "min_change_pct")
+        min_change_pct = 25.0 if min_change_pct is None else min_change_pct
+        min_notional_usd = _coerce_opt_float(data.get("min_notional_usd"), "min_notional_usd")
+        min_notional_usd = 25000.0 if min_notional_usd is None else min_notional_usd
+        if min_change_pct < 0 or min_notional_usd < 0:
+            raise ValueError("min_change_pct and min_notional_usd must be >= 0")
         notes = str(data.get("notes") or "").strip()
         active = 1 if bool(data.get("active", True)) else 0
 
@@ -614,6 +902,9 @@ class Database:
                 )
                 conn.commit()
                 return dict(conn.execute("SELECT * FROM tracked_wallets WHERE id=?", (cur.lastrowid,)).fetchone())
+            except sqlite3.IntegrityError as e:
+                conn.rollback()
+                raise ValueError(f"Tracked wallet address '{address}' already exists") from e
             finally:
                 conn.close()
 
@@ -704,6 +995,9 @@ class Database:
                 )
                 conn.commit()
                 return dict(conn.execute("SELECT * FROM token_tiers WHERE coin=?", (coin,)).fetchone())
+            except sqlite3.IntegrityError as e:
+                conn.rollback()
+                raise ValueError(f"Token '{coin}' already exists") from e
             finally:
                 conn.close()
 
@@ -730,7 +1024,7 @@ class Database:
             try:
                 conn.executemany(
                     """
-                    INSERT INTO oi_snapshots(
+                    INSERT OR REPLACE INTO oi_snapshots(
                         ts_ms, coin, dex, mark_px, open_interest, oi_usd,
                         funding_hourly, day_ntl_vlm, max_leverage
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -766,7 +1060,7 @@ class Database:
                 row = conn.execute(
                     """
                     SELECT * FROM oi_snapshots
-                    WHERE UPPER(coin) = UPPER(?)
+                    WHERE coin = ? COLLATE NOCASE
                       AND ts_ms BETWEEN ? AND ?
                     ORDER BY ABS(ts_ms - ?) ASC
                     LIMIT 1
@@ -781,6 +1075,7 @@ class Database:
 
     def insert_wallet_event(self, event: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
+        wid = int(event["wallet_id"]) if event.get("wallet_id") is not None else None
         with self._lock:
             conn = self._connect()
             try:
@@ -793,7 +1088,7 @@ class Database:
                     """,
                     (
                         int(event["ts_ms"]),
-                        int(event["wallet_id"]),
+                        wid,
                         str(event["wallet_label"]),
                         str(event.get("linked_handle") or ""),
                         1 if event.get("confirmed") else 0,
@@ -806,6 +1101,37 @@ class Database:
                 )
                 conn.commit()
                 return dict(conn.execute("SELECT * FROM wallet_events WHERE id=?", (cur.lastrowid,)).fetchone())
+            finally:
+                conn.close()
+
+    def claim_unseen_wallet_events(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Atomically fetch unseen wallet events and mark them seen in one transaction."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM wallet_events WHERE seen_by_grok = 0 ORDER BY ts_ms DESC LIMIT ?",
+                        (int(limit),),
+                    ).fetchall()
+                ]
+                if rows:
+                    ids = [r["id"] for r in rows]
+                    placeholders = ",".join("?" for _ in ids)
+                    conn.execute(
+                        f"UPDATE wallet_events SET seen_by_grok=1 WHERE id IN ({placeholders})",
+                        ids,
+                    )
+                conn.commit()
+                for r in rows:
+                    r["details"] = json.loads(r.pop("details_json", "{}") or "{}")
+                    r["seen_by_grok"] = 1
+                return rows
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
 
@@ -839,6 +1165,49 @@ class Database:
     # --- Signals ---
 
     def insert_signal(self, sig: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(sig, dict):
+            raise ValueError("Signal payload must be an object")
+        coin = str(sig.get("coin") or "").strip()
+        if not coin:
+            raise ValueError("coin is required")
+        side = str(sig.get("side") or "").strip().lower()
+        if side not in ("long", "short"):
+            raise ValueError("side must be 'long' or 'short'")
+        status = str(sig.get("status") or "surfaced").strip().lower()
+        if status not in _VALID_SIGNAL_STATUSES:
+            raise ValueError(f"status must be one of {_VALID_SIGNAL_STATUSES}")
+        entry_style = str(sig.get("entry_style") or "market").strip().lower()
+        if entry_style not in _VALID_ENTRY_STYLES:
+            raise ValueError(f"entry_style must be one of {_VALID_ENTRY_STYLES}")
+        category = str(sig.get("category") or "").strip()
+        if category and category not in CATEGORIES:
+            raise ValueError(f"category must be empty or one of {CATEGORIES}")
+
+        num_fields = {
+            f: _coerce_opt_float(sig.get(f), f)
+            for f in (
+                "entry_px",
+                "add_px",
+                "stop_px",
+                "tp1_px",
+                "tp2_px",
+                "recommended_size",
+                "planned_risk_usd",
+                "planned_risk_pct",
+            )
+        }
+        raw_sources = sig.get("sources") or []
+        if isinstance(raw_sources, str):
+            sources = [s.strip() for s in raw_sources.split("+") if s.strip()]
+        elif isinstance(raw_sources, (list, tuple)):
+            sources = [str(s).strip() for s in raw_sources if str(s).strip()]
+        else:
+            raise ValueError("sources must be a list of strings")
+
+        liquidity = sig.get("liquidity") if isinstance(sig.get("liquidity"), dict) else {}
+        raw_warnings = sig.get("warnings") or []
+        warnings = [str(w) for w in raw_warnings] if isinstance(raw_warnings, (list, tuple)) else []
+
         now = utc_now_iso()
         source_urls = normalize_source_urls(sig)
         with self._lock:
@@ -855,26 +1224,26 @@ class Database:
                     """,
                     (
                         now,
-                        str(sig["coin"]),
+                        coin,
                         str(sig.get("dex") or ""),
-                        str(sig["side"]),
-                        json.dumps(sig.get("sources") or []),
+                        side,
+                        json.dumps(sources),
                         json.dumps(source_urls),
-                        str(sig.get("category") or ""),
-                        str(sig.get("entry_style") or "market"),
-                        sig.get("entry_px"),
-                        sig.get("add_px"),
-                        sig.get("stop_px"),
-                        sig.get("tp1_px"),
-                        sig.get("tp2_px"),
-                        sig.get("recommended_size"),
-                        sig.get("planned_risk_usd"),
-                        sig.get("planned_risk_pct"),
-                        str(sig.get("status") or "surfaced"),
+                        category,
+                        entry_style,
+                        num_fields["entry_px"],
+                        num_fields["add_px"],
+                        num_fields["stop_px"],
+                        num_fields["tp1_px"],
+                        num_fields["tp2_px"],
+                        num_fields["recommended_size"],
+                        num_fields["planned_risk_usd"],
+                        num_fields["planned_risk_pct"],
+                        status,
                         str(sig.get("thesis") or ""),
                         str(sig.get("ta_summary") or ""),
-                        json.dumps(sig.get("liquidity") or {}),
-                        json.dumps(sig.get("warnings") or []),
+                        json.dumps(liquidity),
+                        json.dumps(warnings),
                     ),
                 )
                 conn.commit()
@@ -897,7 +1266,10 @@ class Database:
     def update_signal(self, signal_id: int, patch: dict[str, Any]) -> dict[str, Any]:
         updates: dict[str, Any] = {}
         if "status" in patch and patch["status"] is not None:
-            updates["status"] = str(patch["status"]).strip()
+            status = str(patch["status"]).strip().lower()
+            if status not in _VALID_SIGNAL_STATUSES:
+                raise ValueError(f"status must be one of {_VALID_SIGNAL_STATUSES}")
+            updates["status"] = status
         if any(k in patch for k in ("tweet_url", "source_url", "tweet_urls", "source_urls")):
             updates["source_urls_json"] = json.dumps(normalize_source_urls(patch))
         with self._lock:
@@ -984,13 +1356,18 @@ class Database:
             finally:
                 conn.close()
 
-    def list_trades(self, limit: int = 200) -> list[dict[str, Any]]:
+    def list_trades(self, limit: int | None = 200) -> list[dict[str, Any]]:
         with self._lock:
             conn = self._connect()
             try:
-                rows = conn.execute(
-                    "SELECT * FROM trades ORDER BY end_ts_ms DESC, id DESC LIMIT ?", (int(limit),)
-                ).fetchall()
+                if limit is None:
+                    rows = conn.execute(
+                        "SELECT * FROM trades ORDER BY end_ts_ms DESC, id DESC"
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM trades ORDER BY end_ts_ms DESC, id DESC LIMIT ?", (int(limit),)
+                    ).fetchall()
                 return [dict(r) for r in rows]
             finally:
                 conn.close()
@@ -1008,6 +1385,11 @@ class Database:
         now = utc_now_iso()
         allowed = ("credit", "category", "execution_tag", "why_takeaway", "signal_id")
         updates = {k: patch[k] for k in allowed if k in patch}
+        if "signal_id" in updates and updates["signal_id"] is not None:
+            raw_sid = updates["signal_id"]
+            if isinstance(raw_sid, bool):
+                raise ValueError("Invalid signal_id reference")
+            updates["signal_id"] = int(raw_sid)
         if not updates:
             existing = self.get_trade(trade_id)
             if existing is None:
@@ -1023,6 +1405,9 @@ class Database:
                 if cur.rowcount == 0:
                     raise KeyError(f"Trade {trade_id} not found")
                 return dict(conn.execute("SELECT * FROM trades WHERE id=?", (int(trade_id),)).fetchone())
+            except sqlite3.IntegrityError as e:
+                conn.rollback()
+                raise ValueError("Invalid signal_id reference") from e
             finally:
                 conn.close()
 
@@ -1054,23 +1439,32 @@ class Database:
         backup_dir = Path(backup_dir)
         backup_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
-        raw_tmp = backup_dir / f"perpdesk-{stamp}.db"
+        raw_tmp = backup_dir / f".perpdesk-{stamp}.db.tmp"
+        gz_tmp = backup_dir / f".perpdesk-{stamp}.db.gz.tmp"
         gz_path = backup_dir / f"perpdesk-{stamp}.db.gz"
-        with self._lock:
-            src = self._connect()
-            try:
-                dst = sqlite3.connect(str(raw_tmp))
+        try:
+            with self._lock:
+                src = self._connect()
                 try:
-                    src.backup(dst)
+                    dst = sqlite3.connect(str(raw_tmp))
+                    try:
+                        src.backup(dst)
+                    finally:
+                        dst.close()
                 finally:
-                    dst.close()
-            finally:
-                src.close()
-        with raw_tmp.open("rb") as f_in, gzip.open(gz_path, "wb") as f_out:
-            shutil.copyfileobj(f_in, f_out)
-        raw_tmp.unlink(missing_ok=True)
-        # Retention pruning
+                    src.close()
+            with raw_tmp.open("rb") as f_in, gzip.open(gz_tmp, "wb") as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            os.chmod(gz_tmp, 0o600)
+            os.replace(gz_tmp, gz_path)
+        except Exception:
+            gz_tmp.unlink(missing_ok=True)
+            raise
+        finally:
+            raw_tmp.unlink(missing_ok=True)
+        # Retention pruning (keep newest keep_days archives, never deleting the just-created one)
         existing = sorted(backup_dir.glob("perpdesk-*.db.gz"))
         for old in existing[:-keep_days]:
-            old.unlink(missing_ok=True)
+            if old != gz_path:
+                old.unlink(missing_ok=True)
         return gz_path

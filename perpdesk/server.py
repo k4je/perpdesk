@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import logging
+import threading
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +20,34 @@ from perpdesk.web import render_app_html
 
 log = logging.getLogger("perpdesk.server")
 
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+_ALLOWED_HOST_SUFFIXES = (".ts.net", ".local", ".home", ".lan", ".internal")
+_CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'; "
+    "form-action 'self'"
+)
+
+
+def _extract_hostname(host_header: str) -> str:
+    h = host_header.strip()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        if end == -1:
+            return ""
+        return h[1:end].lower()
+    if h.count(":") == 1:
+        return h.split(":", 1)[0].strip().lower()
+    return h.lower()
+
 
 class PerpDeskHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -27,11 +57,30 @@ class PerpDeskHTTPServer(ThreadingHTTPServer):
         self.service = service
         self.settings = settings
         self.mcp = MCPHandler(service)
+        self._worker_sem = threading.BoundedSemaphore(32)
         super().__init__(server_address, PerpDeskRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._worker_sem.acquire(timeout=2.0):
+            log.warning("Worker limit reached; dropping connection from %s", client_address)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_sem.release()
 
 
 class PerpDeskRequestHandler(BaseHTTPRequestHandler):
     server: PerpDeskHTTPServer
+    timeout = 15.0
 
     def log_message(self, fmt: str, *args: Any) -> None:
         log.info("%s - %s", self.address_string(), fmt % args)
@@ -39,13 +88,17 @@ class PerpDeskRequestHandler(BaseHTTPRequestHandler):
     # --- Security Helpers ---
 
     def _is_funnel_request(self) -> bool:
-        val = (self.headers.get("Tailscale-Funnel-Request") or "").strip()
-        return bool(val and val != "0" and val.lower() != "false")
+        values = self.headers.get_all("Tailscale-Funnel-Request") or []
+        for raw in values:
+            val = (raw or "").strip()
+            if val and val != "0" and val.lower() != "false":
+                return True
+        return False
 
     def _check_bearer_auth(self) -> bool:
         expected = self.server.settings.api_token
-        if not expected:
-            return True
+        if not expected or expected.startswith("change-me"):
+            return False
         auth = (self.headers.get("Authorization") or "").strip()
         if not auth.lower().startswith("bearer "):
             return False
@@ -62,7 +115,31 @@ class PerpDeskRequestHandler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _require_private_ui(self) -> bool:
+    def _is_allowed_ui_host(self, host_header: str) -> bool:
+        host = _extract_hostname(host_header)
+        if not host:
+            return False
+        if host in ("localhost", "127.0.0.1", "::1"):
+            return True
+        if host in self.server.settings.allowed_hosts:
+            return True
+        try:
+            ip = ipaddress.ip_address(host)
+            return (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or (ip.version == 4 and ip in _TAILSCALE_CGNAT)
+            )
+        except ValueError:
+            pass
+        if any(host.endswith(suffix) for suffix in _ALLOWED_HOST_SUFFIXES):
+            return True
+        if "." not in host:
+            return True
+        return False
+
+    def _require_private_ui(self, *, method: str = "GET", is_api: bool = False) -> bool:
         if self.server.settings.block_ui_on_funnel and self._is_funnel_request():
             self._send_json(
                 HTTPStatus.FORBIDDEN,
@@ -72,9 +149,58 @@ class PerpDeskRequestHandler(BaseHTTPRequestHandler):
                 },
             )
             return False
+
+        host_header = (self.headers.get("Host") or "").strip()
+        if host_header and not self._is_allowed_ui_host(host_header):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Forbidden", "message": "Host not allowed for private Web UI."},
+            )
+            return False
+
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Forbidden", "message": "Cross-site requests are not allowed."},
+            )
+            return False
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            origin_netloc = urllib.parse.urlsplit(origin).netloc.lower()
+            if origin_netloc != host_header.lower():
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Forbidden", "message": "Origin mismatch."},
+                )
+                return False
+
+        if is_api and method in ("POST", "PUT", "PATCH", "DELETE"):
+            if (self.headers.get("X-PerpDesk-UI") or "").strip() != "1":
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Forbidden", "message": "Missing X-PerpDesk-UI header."},
+                )
+                return False
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    {"error": "UnsupportedMediaType", "message": "Content-Type must be application/json."},
+                )
+                return False
+
         return True
 
     # --- Response Helpers ---
+
+    def _send_security_headers(self, *, is_html: bool = False) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if is_html:
+            self.send_header("Content-Security-Policy", _CSP_HEADER)
 
     def _send_json(
         self,
@@ -89,6 +215,7 @@ class PerpDeskRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers(is_html=False)
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -102,6 +229,7 @@ class PerpDeskRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers(is_html=False)
         self.end_headers()
         self.wfile.write(data)
 
@@ -111,19 +239,26 @@ class PerpDeskRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers(is_html=True)
         self.end_headers()
         self.wfile.write(body)
 
     def _read_json_body(self) -> Any:
-        length = int(self.headers.get("Content-Length") or "0")
-        if length <= 0:
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError as e:
+            raise ValidationError("Invalid Content-Length header.") from e
+        if length < 0:
+            raise ValidationError("Content-Length must be non-negative.")
+        if length == 0:
             return {}
         if length > 2 * 1024 * 1024:
             raise ValidationError("Request body exceeds 2 MB limit.")
         raw = self.rfile.read(length)
         try:
             return json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
             raise ValidationError(f"Invalid JSON body: {e}") from e
 
     # --- Dispatch ---
@@ -162,14 +297,14 @@ class PerpDeskRequestHandler(BaseHTTPRequestHandler):
 
             # Private Web UI (LAN / Tailnet only — 403 via Tailscale Funnel)
             if method == "GET" and path in ("/", "/dashboard"):
-                if not self._require_private_ui():
+                if not self._require_private_ui(method=method, is_api=False):
                     return
                 self._send_html(200, render_app_html())
                 return
 
             # Private UI JSON endpoints (LAN / Tailnet only — 403 via Tailscale Funnel)
             if path.startswith("/ui/api/"):
-                if not self._require_private_ui():
+                if not self._require_private_ui(method=method, is_api=True):
                     return
                 self._handle_shared_api(method, "/api/" + path[len("/ui/api/"):], query)
                 return
@@ -213,9 +348,9 @@ class PerpDeskRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "ValidationError", "message": str(e)})
         except (NotFoundError, KeyError) as e:
             self._send_json(404, {"error": "NotFound", "message": str(e)})
-        except Exception as e:
+        except Exception:
             log.exception("Unhandled error for %s %s", method, path)
-            self._send_json(500, {"error": "InternalServerError", "message": str(e)})
+            self._send_json(500, {"error": "InternalServerError", "message": "Internal server error"})
 
     def _handle_shared_api(self, method: str, path: str, query: dict[str, str]) -> None:
         s = self.server.service

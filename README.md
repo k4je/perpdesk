@@ -132,8 +132,6 @@ chmod 600 .env
 
 ### 2. Run with Docker Compose (Recommended on Raspberry Pi)
 
-> Note: `docker-compose.yml` attaches to an optional external `webproxy` network (for Nginx Proxy Manager). If you don't use an external `webproxy` network, remove the `networks:` block or create it once with `docker network create webproxy`.
-
 ```bash
 mkdir -p data/backups
 docker compose up -d --build
@@ -180,7 +178,7 @@ python3 -m perpdesk backup                  # Online compressed SQLite backup
 
 - Never commit `.env` or anything inside `./data/`.
 - `PERPDESK_BLOCK_UI_ON_FUNNEL=true` (default) enforces `403 Forbidden` on `/` and `/ui/api/*` whenever `Tailscale-Funnel-Request` is present.
-- All `/mcp` and `/api/*` requests require `Authorization: Bearer <PERPDESK_API_TOKEN>` validated with constant-time `hmac.compare_digest`.
+- All `/mcp` and `/api/*` requests require `Authorization: Bearer <PERPDESK_API_TOKEN>` validated with constant-time `hmac.compare_digest`. `serve` fails closed unless `PERPDESK_API_TOKEN` is set to a non-placeholder token of at least 24 characters (use `--allow-insecure-local` only for local development).
 - Perp Desk is strictly read-only on Hyperliquid and never stores private keys or API trading secrets.
 
 ## License

@@ -911,11 +911,14 @@ class PerpDeskService:
 
             # Perp wallet across main + xyz + io
             cur_positions: dict[str, dict[str, Any]] = {}
+            dex_failed = False
             for dex in ("", "xyz", "io"):
                 try:
                     st = self.hl.get_perp_state(addr, dex)
-                except Exception:
-                    continue
+                except Exception as e:
+                    log.warning("Perp poll failed for %s dex '%s': %s; skipping diff", w["label"], dex, e)
+                    dex_failed = True
+                    break
                 for ap in st.get("assetPositions") or []:
                     p = ap.get("position") or {}
                     szi = float(p.get("szi") or 0.0)
@@ -927,6 +930,8 @@ class PerpDeskService:
                         "entry_px": float(p.get("entryPx") or 0.0),
                         "notional_usd": round(abs(float(p.get("positionValue") or 0.0)), 2),
                     }
+            if dex_failed:
+                continue
 
             if not is_baseline:
                 prev_pos = prev.get("positions") or {}
@@ -1016,9 +1021,10 @@ class PerpDeskService:
     def get_wallet_alerts(self, *, mark_seen: bool = True, refresh_now: bool = False) -> dict[str, Any]:
         if refresh_now:
             self.poll_tracked_wallets()
-        events = self.db.list_wallet_events(unseen_only=True, limit=30)
-        if mark_seen and events:
-            self.db.mark_wallet_events_seen([e["id"] for e in events])
+        if mark_seen:
+            events = self.db.claim_unseen_wallet_events(limit=30)
+        else:
+            events = self.db.list_wallet_events(unseen_only=True, limit=30)
         return {"alerts": events, "count": len(events)}
 
     # --- Journal Auto-Sync & Scoreboard ---
@@ -1042,16 +1048,31 @@ class PerpDeskService:
             min_end_ts_ms=start_ms,
         )
 
-        # Match any recent surfaced signal on same coin/direction within 72h for auto-suggestion
+        # Match any recent surfaced/taken signal on same coin/direction within 72h prior to trade entry
         recent_signals = self.db.list_signals(limit=80)
         newly_added: list[dict[str, Any]] = []
+        max_match_window_ms = 72 * 3600 * 1000
 
         for tr in rolled:
             matched_credit = "Unassigned"
             matched_cat = ""
             matched_sig_id = None
+            trade_start_ms = int(tr["start_ts_ms"])
             for s in recent_signals:
-                if s["coin"].upper() == tr["coin"].upper() and s["side"].lower() == tr["direction"].lower():
+                if s.get("status") not in ("surfaced", "taken"):
+                    continue
+                if s["coin"].upper() != tr["coin"].upper() or s["side"].lower() != tr["direction"].lower():
+                    continue
+                try:
+                    sig_ms = int(
+                        datetime.strptime(str(s["created_at"]), "%Y-%m-%dT%H:%M:%SZ")
+                        .replace(tzinfo=timezone.utc)
+                        .timestamp()
+                        * 1000
+                    )
+                except (KeyError, ValueError):
+                    continue
+                if sig_ms <= trade_start_ms + 60_000 and (trade_start_ms - sig_ms) <= max_match_window_ms:
                     if s["sources"]:
                         matched_credit = " + ".join(s["sources"])
                     matched_cat = s.get("category") or ""
@@ -1082,7 +1103,7 @@ class PerpDeskService:
             raise NotFoundError(str(e)) from e
 
     def get_scoreboard(self) -> dict[str, Any]:
-        trades = self.db.list_trades(limit=1000)
+        trades = self.db.list_trades(limit=None)
         accounts = self.db.list_x_accounts()
         tier_map = self.db.get_token_tier_map()
 
@@ -1227,12 +1248,15 @@ class PerpDeskService:
         }
 
     def _record_webhook_result(self, kind: str, result: dict[str, Any]) -> None:
-        saved = self.db.get_setting("webhook_status", {}) or {}
-        saved[kind] = {
+        sanitized: dict[str, Any] = {
             "at": datetime.now(self.settings.tz).strftime("%Y-%m-%d %H:%M ET"),
-            **result,
         }
-        self.db.set_setting("webhook_status", saved)
+        for key in ("sent", "status", "skipped", "slot", "reason"):
+            if key in result:
+                sanitized[key] = result[key]
+        if result.get("error"):
+            sanitized["error"] = str(result["error"])[:200]
+        self.db.update_setting_dict("webhook_status", {kind: sanitized})
 
     def trigger_scan_webhook(self, *, slot: str = "manual", force: bool = False, opener: Any = None) -> dict[str, Any]:
         url = self.settings.scan_webhook_url

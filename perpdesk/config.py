@@ -45,6 +45,7 @@ class Settings:
     journal_webhook_url: str = ""
     journal_webhook_secret: str = ""
     hl_api_url: str = "https://api.hyperliquid.xyz/info"
+    allowed_hosts: tuple[str, ...] = ()
 
     @property
     def tz(self) -> ZoneInfo:
@@ -74,4 +75,9 @@ class Settings:
             journal_webhook_url=os.environ.get("PERPDESK_JOURNAL_WEBHOOK_URL", "").strip(),
             journal_webhook_secret=os.environ.get("PERPDESK_JOURNAL_WEBHOOK_SECRET", "").strip(),
             hl_api_url=os.environ.get("PERPDESK_HL_API_URL", "https://api.hyperliquid.xyz/info").strip(),
+            allowed_hosts=tuple(
+                h.strip().lower()
+                for h in os.environ.get("PERPDESK_ALLOWED_HOSTS", "").split(",")
+                if h.strip()
+            ),
         )

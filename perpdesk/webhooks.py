@@ -7,8 +7,22 @@ import hmac
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so webhook auth/secret headers can never leak."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "Redirects are disabled for webhooks",
+            headers,
+            fp,
+        )
 
 
 def sign_payload(body_bytes: bytes, secret: str, timestamp: int | None = None) -> tuple[str, str]:
@@ -30,6 +44,9 @@ def post_webhook(
     """POST JSON to a Grok Bot routine webhook with optional Bearer + HMAC-SHA256 signing."""
     if not url:
         return {"sent": False, "reason": "webhook_url_not_configured"}
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return {"sent": False, "reason": "webhook_url_must_be_https"}
     body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
@@ -43,7 +60,7 @@ def post_webhook(
         headers["X-Webhook-Secret"] = secret
 
     req = urllib.request.Request(url, data=body_bytes, method="POST", headers=headers)
-    fn = opener or urllib.request.urlopen
+    fn = opener or urllib.request.build_opener(_NoRedirectHandler).open
     try:
         with fn(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)

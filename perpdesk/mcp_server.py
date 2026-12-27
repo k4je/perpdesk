@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from perpdesk import __version__
 from perpdesk.service import NotFoundError, PerpDeskService, ValidationError
+
+log = logging.getLogger("perpdesk.mcp")
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -203,6 +206,8 @@ class MCPHandler:
         if isinstance(payload, list):
             if not payload:
                 return 400, self._error(None, -32600, "Empty batch")
+            if len(payload) > 20:
+                return 400, self._error(None, -32600, "Batch size exceeds maximum of 20")
             responses = []
             for item in payload:
                 resp = self._handle_one(item)
@@ -276,8 +281,9 @@ class MCPHandler:
                         "isError": True,
                     },
                 )
-            except Exception as e:
-                err_payload = {"error": "InternalError", "message": str(e)}
+            except Exception:
+                log.exception("MCP tool '%s' failed", tool_name)
+                err_payload = {"error": "InternalError", "message": "Internal server error"}
                 return self._result(
                     req_id,
                     {

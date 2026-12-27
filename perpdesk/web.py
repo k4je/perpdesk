@@ -489,8 +489,12 @@ function toast(msg) {
 }
 async function api(path, opts={}) {
   const r = await fetch('/ui/api' + path, {
-    headers: {'Content-Type': 'application/json'},
     ...opts,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-PerpDesk-UI': '1',
+      ...(opts.headers || {}),
+    },
   });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.message || ('HTTP ' + r.status));
@@ -552,11 +556,11 @@ function renderJournal() {
   const lb = STATE.live_book;
   const hip4Sub = (lb && lb.hip4_total_value_usd > 0) ? ` · HIP-4 ${fmtUsd(lb.hip4_total_value_usd)} excl.` : '';
   document.getElementById('kpi-strip').innerHTML = `
-    <div class="kpi"><div class="lbl">Whole Account</div><div class="val">${lb ? fmtUsd(lb.whole_account_usd) : '--'}</div><div class="sub">${lb ? `USDC ${fmtUsd(lb.spot_usdc)} · HYPE ${lb.spot_hype}${hip4Sub}` : (STATE.live_error || 'Live offline')}</div></div>
-    <div class="kpi"><div class="lbl">Closed Trades (v1)</div><div class="val">${tot.closed_trades}</div><div class="sub">${tot.wins}W / ${tot.losses}L (${tot.win_rate_pct}%)</div></div>
+    <div class="kpi"><div class="lbl">Whole Account</div><div class="val">${lb ? fmtUsd(lb.whole_account_usd) : '--'}</div><div class="sub">${lb ? `USDC ${fmtUsd(lb.spot_usdc)} · HYPE ${esc(lb.spot_hype)}${hip4Sub}` : esc(STATE.live_error || 'Live offline')}</div></div>
+    <div class="kpi"><div class="lbl">Closed Trades (v1)</div><div class="val">${esc(tot.closed_trades)}</div><div class="sub">${esc(tot.wins)}W / ${esc(tot.losses)}L (${esc(tot.win_rate_pct)}%)</div></div>
     <div class="kpi"><div class="lbl">Net P&amp;L (ex-Fund)</div><div class="val ${pnlCls(tot.net_ex_funding)}">${fmtUsd(tot.net_ex_funding, true)}</div><div class="sub">Funding: ${fmtUsd(tot.funding, true)}</div></div>
     <div class="kpi"><div class="lbl">Net P&amp;L (incl-Fund)</div><div class="val ${pnlCls(tot.net_incl_funding)}">${fmtUsd(tot.net_incl_funding, true)}</div><div class="sub">Best: ${esc(tot.biggest_win || '--')}</div></div>
-    <div class="kpi"><div class="lbl">Open Exposure</div><div class="val">${lb ? lb.open_positions_count + ' pos' : '--'}</div><div class="sub">${lb ? `Risk ${fmtUsd(lb.total_open_risk_usd)} (${lb.total_open_risk_pct}%)` : '--'}</div></div>
+    <div class="kpi"><div class="lbl">Open Exposure</div><div class="val">${lb ? esc(lb.open_positions_count) + ' pos' : '--'}</div><div class="sub">${lb ? `Risk ${fmtUsd(lb.total_open_risk_usd)} (${esc(lb.total_open_risk_pct)}%)` : '--'}</div></div>
   `;
 
   // Open positions (+ optional auto-hiding read-only HIP-4 Outcomes strip)
@@ -574,12 +578,12 @@ function renderJournal() {
         html += `<tr>
           <td><strong>${esc(p.coin)}</strong></td>
           <td><span class="pill ${p.side==='Long'?'green':'red'}">${esc(p.side)}</span></td>
-          <td class="num">${p.size}</td>
-          <td class="num">${p.entry_px}</td>
-          <td class="num">${p.mark_px}</td>
+          <td class="num">${esc(p.size)}</td>
+          <td class="num">${esc(p.entry_px)}</td>
+          <td class="num">${esc(p.mark_px)}</td>
           <td class="num ${pnlCls(p.unrealized_pnl)}">${fmtUsd(p.unrealized_pnl, true)}</td>
-          <td class="num">${p.stop_px ?? '<span class="neg">None</span>'}</td>
-          <td class="num">${p.tp_px ?? '--'}</td>
+          <td class="num">${p.stop_px !== null && p.stop_px !== undefined ? esc(p.stop_px) : '<span class="neg">None</span>'}</td>
+          <td class="num">${p.tp_px !== null && p.tp_px !== undefined ? esc(p.tp_px) : '--'}</td>
           <td class="num">${p.risk_to_stop_usd !== null ? fmtUsd(p.risk_to_stop_usd) : '--'}</td>
           <td class="num ${pnlCls(p.daily_funding_usd)}">${fmtUsd(p.daily_funding_usd, true)}</td>
         </tr>`;
@@ -601,14 +605,14 @@ function renderJournal() {
         <table><thead><tr><th>Market</th><th>Side</th><th class="num">Shares</th><th class="num">Avg Cost</th><th class="num">Mark</th><th class="num">Value</th><th class="num">uPnL</th><th>Resting Orders</th></tr></thead><tbody>`;
       for (const h of hip4List) {
         const ordersTxt = (h.resting_orders || []).length
-          ? h.resting_orders.map(o => `${esc(o.side)} ${o.size} @ ${o.limit_px}`).join(' · ')
+          ? h.resting_orders.map(o => `${esc(o.side)} ${esc(o.size)} @ ${esc(o.limit_px)}`).join(' · ')
           : '<span class="muted">--</span>';
         html += `<tr>
           <td><strong>${esc(h.market)}</strong>${h.detail ? `<div class="sig-sub">${esc(h.detail)} · <span class="mono">${esc(h.coin)}</span></div>` : `<div class="sig-sub mono">${esc(h.coin)}</div>`}</td>
           <td><span class="pill purple">${esc(h.side_label)}</span></td>
-          <td class="num">${h.shares}</td>
-          <td class="num">${h.avg_cost_px !== null ? h.avg_cost_px : '--'}</td>
-          <td class="num">${h.mark_px !== null ? h.mark_px : '--'}</td>
+          <td class="num">${esc(h.shares)}</td>
+          <td class="num">${h.avg_cost_px !== null ? esc(h.avg_cost_px) : '--'}</td>
+          <td class="num">${h.mark_px !== null ? esc(h.mark_px) : '--'}</td>
           <td class="num">${h.value_usd !== null ? fmtUsd(h.value_usd) : '--'}</td>
           <td class="num ${pnlCls(h.unrealized_pnl)}">${h.unrealized_pnl !== null ? fmtUsd(h.unrealized_pnl, true) : '--'}</td>
           <td style="font-size:12px">${ordersTxt}</td>
@@ -693,16 +697,16 @@ function renderJournal() {
       <td><strong>${esc(t.coin)}</strong>${t.averaged_into_loss ? ' <span class="pill amber" title="Multiple entries averaged into a losing trade">AvgDn</span>' : ''}</td>
       <td><span class="pill ${t.direction==='Long'?'green':'red'}">${esc(t.direction)}</span></td>
       <td style="font-size:12px;white-space:nowrap">${esc(t.start_et)} → ${esc(t.end_et)}</td>
-      <td class="num">${t.entry_avg} / ${t.exit_avg}</td>
-      <td class="num">${t.max_size}</td>
-      <td class="num">${t.hold_hours}h</td>
+      <td class="num">${esc(t.entry_avg)} / ${esc(t.exit_avg)}</td>
+      <td class="num">${esc(t.max_size)}</td>
+      <td class="num">${esc(t.hold_hours)}h</td>
       <td class="num ${pnlCls(t.net_ex_funding)}">${fmtUsd(t.net_ex_funding, true)}</td>
       <td class="num ${pnlCls(t.funding)}">${fmtUsd(t.funding, true)}</td>
       <td class="num ${pnlCls(t.net_incl_funding)}"><strong>${fmtUsd(t.net_incl_funding, true)}</strong></td>
       <td><strong>${esc(t.credit)}</strong></td>
       <td>${t.execution_tag ? `<span class="pill">${esc(t.execution_tag)}</span>` : '<span class="muted">--</span>'}</td>
       <td style="font-size:12px;max-width:260px">${esc(t.why_takeaway)}</td>
-      <td><button class="sm" onclick="openTradeModal(${t.id})">Edit</button></td>
+      <td><button class="sm" onclick="openTradeModal(${Number(t.id)})">Edit</button></td>
     </tr>`).join('') + '</tbody></table>';
   }
 }
@@ -763,11 +767,11 @@ function renderSignalLevels(s) {
   const hasTp = (s.tp1_px !== null && s.tp1_px !== undefined) || (s.tp2_px !== null && s.tp2_px !== undefined);
   if (!hasEntry && !hasStop && !hasTp) return '<span class="muted">--</span>';
   const line1 = hasEntry
-    ? `<div><span class="muted">E</span> <strong>${s.entry_px}</strong>${s.add_px ? ` <span class="muted">· Add</span> ${s.add_px}` : ''}</div>`
+    ? `<div><span class="muted">E</span> <strong>${esc(s.entry_px)}</strong>${s.add_px ? ` <span class="muted">· Add</span> ${esc(s.add_px)}` : ''}</div>`
     : '';
-  const tpStr = hasTp ? `${s.tp1_px ?? '--'}${s.tp2_px ? '/' + s.tp2_px : ''}` : '';
+  const tpStr = hasTp ? `${esc(s.tp1_px ?? '--')}${s.tp2_px ? '/' + esc(s.tp2_px) : ''}` : '';
   const line2Parts = [];
-  if (hasStop) line2Parts.push(`<span class="muted">SL</span> ${s.stop_px}`);
+  if (hasStop) line2Parts.push(`<span class="muted">SL</span> ${esc(s.stop_px)}`);
   if (tpStr) line2Parts.push(`<span class="muted">TP</span> ${tpStr}`);
   const line2 = line2Parts.length ? `<div>${line2Parts.join(' <span class="muted">·</span> ')}</div>` : '';
   return `<div class="sig-levels">${line1}${line2}</div>`;
@@ -853,8 +857,8 @@ function renderAccountsAndWallets() {
       <td><input type="checkbox" ${a.active?'checked':''} onchange="quickUpdateAccount(${a.id}, {active:this.checked})"></td>
       <td style="font-size:12px;max-width:260px" class="muted">${esc(a.notes)}</td>
       <td style="white-space:nowrap">
-        <button class="sm" onclick="openAccountModal(${a.id})">Edit</button>
-        <button class="sm danger" onclick="deleteAccount(${a.id}, '${esc(a.handle)}')">Del</button>
+        <button class="sm" onclick="openAccountModal(${Number(a.id)})">Edit</button>
+        <button class="sm danger" onclick="deleteAccount(${Number(a.id)})">Del</button>
       </td>
     </tr>`;
   });
@@ -871,7 +875,7 @@ function renderAccountsAndWallets() {
       <td><span class="pill">${esc(w.wallet_kind)}</span></td>
       <td>${w.confirmed ? '<span class="pill green">Confirmed</span>' : '<span class="pill amber">Unconfirmed</span>'}</td>
       <td><input type="checkbox" ${w.active?'checked':''} onchange="toggleWallet(${w.id}, this.checked)"></td>
-      <td><button class="sm danger" onclick="deleteWallet(${w.id}, '${esc(w.label)}')">Del</button></td>
+      <td><button class="sm danger" onclick="deleteWallet(${Number(w.id)})">Del</button></td>
     </tr>`).join('') + '</tbody></table>';
 }
 
@@ -892,10 +896,10 @@ function renderTokens() {
         <div class="note">${esc(t.notes || '')}</div>
       </div>
       <div style="display:flex;gap:4px">
-        ${tier!=='favorite' ? `<button class="sm" title="Move to Favorites" onclick="moveToken(${t.id}, '${esc(t.coin)}', 'favorite', '${esc(t.notes)}')">Fav</button>` : ''}
-        ${tier!=='neutral' ? `<button class="sm" title="Move to Neutral" onclick="moveToken(${t.id}, '${esc(t.coin)}', 'neutral', '${esc(t.notes)}')">Neut</button>` : ''}
-        ${tier!=='short_candidate' ? `<button class="sm" title="Move to Short Candidates" onclick="moveToken(${t.id}, '${esc(t.coin)}', 'short_candidate', '${esc(t.notes)}')">Short</button>` : ''}
-        <button class="sm danger" onclick="deleteToken(${t.id})">×</button>
+        ${tier!=='favorite' ? `<button class="sm" title="Move to Favorites" onclick="moveToken(${Number(t.id)}, 'favorite')">Fav</button>` : ''}
+        ${tier!=='neutral' ? `<button class="sm" title="Move to Neutral" onclick="moveToken(${Number(t.id)}, 'neutral')">Neut</button>` : ''}
+        ${tier!=='short_candidate' ? `<button class="sm" title="Move to Short Candidates" onclick="moveToken(${Number(t.id)}, 'short_candidate')">Short</button>` : ''}
+        <button class="sm danger" onclick="deleteToken(${Number(t.id)})">×</button>
       </div>
     </div>`).join('');
   }
@@ -937,46 +941,46 @@ function renderRules() {
 
     <div class="rule-card">
       <h3>Position Sizing (% of Account)</h3>
-      <div class="field"><label>Standard Risk %</label><input type="number" step="0.25" id="r-std-risk" value="${r.standard_risk_pct}"></div>
-      <div class="field" style="margin-top:8px"><label>High-Conviction Risk %</label><input type="number" step="0.25" id="r-hi-risk" value="${r.high_conviction_risk_pct}"></div>
-      <div class="field" style="margin-top:8px"><label>Hard Max Risk %</label><input type="number" step="0.25" id="r-max-risk" value="${r.max_risk_pct}"></div>
-      <div class="field" style="margin-top:8px"><label>Optional Max Leverage Cap (0 = HL Max)</label><input type="number" step="1" min="0" id="r-pref-lev" value="${r.preferred_max_leverage ?? 0}"></div>
+      <div class="field"><label>Standard Risk %</label><input type="number" step="0.25" id="r-std-risk" value="${esc(r.standard_risk_pct)}"></div>
+      <div class="field" style="margin-top:8px"><label>High-Conviction Risk %</label><input type="number" step="0.25" id="r-hi-risk" value="${esc(r.high_conviction_risk_pct)}"></div>
+      <div class="field" style="margin-top:8px"><label>Hard Max Risk %</label><input type="number" step="0.25" id="r-max-risk" value="${esc(r.max_risk_pct)}"></div>
+      <div class="field" style="margin-top:8px"><label>Optional Max Leverage Cap (0 = HL Max)</label><input type="number" step="1" min="0" id="r-pref-lev" value="${esc(r.preferred_max_leverage ?? 0)}"></div>
       <div class="muted" style="font-size:11px;margin-top:4px">Leave at 0 to allow up to Hyperliquid's max leverage per coin (sizing is driven by % risk &amp; stop distance, never forced to max lev).</div>
-      <div class="field" style="margin-top:8px"><label>Max Open Positions</label><input type="number" step="1" id="r-max-pos" value="${r.max_open_positions}"></div>
-      <div class="field" style="margin-top:8px"><label>Max Total Open Risk %</label><input type="number" step="0.5" id="r-max-open-risk" value="${r.max_open_risk_pct}"></div>
+      <div class="field" style="margin-top:8px"><label>Max Open Positions</label><input type="number" step="1" id="r-max-pos" value="${esc(r.max_open_positions)}"></div>
+      <div class="field" style="margin-top:8px"><label>Max Total Open Risk %</label><input type="number" step="0.5" id="r-max-open-risk" value="${esc(r.max_open_risk_pct)}"></div>
     </div>
 
     <div class="rule-card">
       <h3>Scaled Averaging (High-Conviction)</h3>
       <label class="chk-row"><input type="checkbox" id="r-scale-avg" ${r.allow_scaled_averaging?'checked':''}> Allow Starter + Add-Lower Tranches (within 1R)</label>
-      <div class="field" style="margin-top:8px"><label>Starter Tranche %</label><input type="number" step="5" id="r-t1-pct" value="${r.starter_tranche_pct}"></div>
-      <div class="field" style="margin-top:8px"><label>Add-Lower Tranche %</label><input type="number" step="5" id="r-t2-pct" value="${r.add_tranche_pct}"></div>
-      <div class="field" style="margin-top:8px"><label>Min Stop Distance (× 1h ATR)</label><input type="number" step="0.1" id="r-min-atr" value="${r.min_stop_atr_mult}"></div>
+      <div class="field" style="margin-top:8px"><label>Starter Tranche %</label><input type="number" step="5" id="r-t1-pct" value="${esc(r.starter_tranche_pct)}"></div>
+      <div class="field" style="margin-top:8px"><label>Add-Lower Tranche %</label><input type="number" step="5" id="r-t2-pct" value="${esc(r.add_tranche_pct)}"></div>
+      <div class="field" style="margin-top:8px"><label>Min Stop Distance (× 1h ATR)</label><input type="number" step="0.1" id="r-min-atr" value="${esc(r.min_stop_atr_mult)}"></div>
     </div>
 
     <div class="rule-card">
       <h3>Targets &amp; Funding</h3>
       <label class="chk-row"><input type="checkbox" id="r-anchor-tp" ${r.anchor_tp_to_chart_levels?'checked':''}> Anchor TP1/TP2 to Chart Levels &amp; Book Walls</label>
-      <div class="field" style="margin-top:8px"><label>TP1 Reference R</label><input type="number" step="0.25" id="r-tp1-r" value="${r.tp1_r_reference}"></div>
-      <div class="field" style="margin-top:8px"><label>TP1 Scale-Out %</label><input type="number" step="5" id="r-tp1-pct" value="${r.tp1_scale_out_pct}"></div>
-      <div class="field" style="margin-top:8px"><label>TP2 Reference R</label><input type="number" step="0.25" id="r-tp2-r" value="${r.tp2_r_reference}"></div>
-      <div class="field" style="margin-top:8px"><label>Max 3d Funding Drag (% of Target)</label><input type="number" step="5" id="r-fund-cap" value="${r.max_funding_profit_pct}"></div>
+      <div class="field" style="margin-top:8px"><label>TP1 Reference R</label><input type="number" step="0.25" id="r-tp1-r" value="${esc(r.tp1_r_reference)}"></div>
+      <div class="field" style="margin-top:8px"><label>TP1 Scale-Out %</label><input type="number" step="5" id="r-tp1-pct" value="${esc(r.tp1_scale_out_pct)}"></div>
+      <div class="field" style="margin-top:8px"><label>TP2 Reference R</label><input type="number" step="0.25" id="r-tp2-r" value="${esc(r.tp2_r_reference)}"></div>
+      <div class="field" style="margin-top:8px"><label>Max 3d Funding Drag (% of Target)</label><input type="number" step="5" id="r-fund-cap" value="${esc(r.max_funding_profit_pct)}"></div>
     </div>
 
     <div class="rule-card">
       <h3>Liquidity Gate &amp; Tilt Notices</h3>
       <label class="chk-row"><input type="checkbox" id="r-liq-gate" ${r.liquidity_gate_enabled?'checked':''}> Liquidity &amp; Spread Gate ON</label>
-      <div class="field" style="margin-top:6px"><label>Max Spread (bps)</label><input type="number" step="1" id="r-max-spread" value="${r.max_spread_bps}"></div>
-      <div class="field" style="margin-top:6px"><label>Min ±1% Book Depth ($)</label><input type="number" step="5000" id="r-min-depth" value="${r.min_depth_1pct_usd}"></div>
+      <div class="field" style="margin-top:6px"><label>Max Spread (bps)</label><input type="number" step="1" id="r-max-spread" value="${esc(r.max_spread_bps)}"></div>
+      <div class="field" style="margin-top:6px"><label>Min ±1% Book Depth ($)</label><input type="number" step="5000" id="r-min-depth" value="${esc(r.min_depth_1pct_usd)}"></div>
       <label class="chk-row"><input type="checkbox" id="r-xyz-off" ${r.warn_offhours_xyz?'checked':''}> Warn on Off-Hours xyz: Equity Perps</label>
       <hr style="border:0;border-top:1px solid var(--border);margin:10px 0">
       <label class="chk-row"><input type="checkbox" id="r-tilt-warn" ${r.tilt_warning_enabled?'checked':''}> Show Tilt / Loss-Chasing Warning on Tickets</label>
       <label class="chk-row"><input type="checkbox" id="r-tilt-halt" ${r.tilt_hard_halt?'checked':''}> Hard-Halt Grok Scans on Tilt Trigger</label>
       <label class="chk-row"><input type="checkbox" id="r-pause" ${r.manual_pause?'checked':''}> Manual Pause All Grok Scans</label>
       <div class="form-row" style="margin-top:6px">
-        <div class="field"><label>24h Losses Trigger</label><input type="number" id="r-tilt-n" value="${r.tilt_stopouts_24h}"></div>
-        <div class="field"><label>24h Loss %</label><input type="number" step="0.5" id="r-tilt-pct" value="${r.tilt_loss_24h_pct}"></div>
-        <div class="field"><label>Coin Cooldown (h)</label><input type="number" id="r-cd-h" value="${r.same_coin_cooldown_hours}"></div>
+        <div class="field"><label>24h Losses Trigger</label><input type="number" id="r-tilt-n" value="${esc(r.tilt_stopouts_24h)}"></div>
+        <div class="field"><label>24h Loss %</label><input type="number" step="0.5" id="r-tilt-pct" value="${esc(r.tilt_loss_24h_pct)}"></div>
+        <div class="field"><label>Coin Cooldown (h)</label><input type="number" id="r-cd-h" value="${esc(r.same_coin_cooldown_hours)}"></div>
       </div>
     </div>
   `;
@@ -1198,11 +1202,11 @@ async function runLiveChartScan() {
     out.innerHTML = `
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px">
         <strong style="font-size:16px">${esc(d.coin)}</strong>
-        <span class="pill blue">Mark ${d.market.mark_px}</span>
+        <span class="pill blue">Mark ${esc(d.market.mark_px)}</span>
         <span class="pill" title="Sizing uses % risk & stop distance, capped by min(HL max leverage, your Preferred Max Leverage rule)">${esc(levText)}</span>
         ${tierBadge(d.token_tier)}
         <span class="pill ${l2.gate_status==='pass'?'green':l2.gate_status==='fail'?'red':'amber'}">Liq Gate: ${esc(l2.gate_status)} (${esc(l2.gate_note)})</span>
-        <span class="pill">BTC 4H: ${esc(d.btc_regime.trend_4h)} (${d.btc_regime.close})</span>
+        <span class="pill">BTC 4H: ${esc(d.btc_regime.trend_4h)} (${esc(d.btc_regime.close)})</span>
       </div>
 
       <div class="svg-chart-wrap">
@@ -1231,23 +1235,23 @@ async function runLiveChartScan() {
       <div class="grid-3">
         <div>
           <strong>Structure (1D / 4H / 1H)</strong><br>
-          1D: ${esc(t1d.trend)} · RSI ${t1d.rsi14 ?? '--'} · EMA20 ${t1d.ema20 ?? '--'}<br>
-          4H: ${esc(t4.trend)} · RSI ${t4.rsi14 ?? '--'} · EMA20 ${t4.ema20 ?? '--'} (${t4.dist_from_ema20_atrs ?? '--'} ATR)<br>
-          1H: ${esc(t1h.trend)} · ATR ${t1h.atr14 ?? '--'} (${t1h.atr_pct ?? '--'}%)<br>
-          4H Res: ${(t4.resistance_above||[]).join(', ') || '--'}<br>
-          4H Sup: ${(t4.support_below||[]).join(', ') || '--'}
+          1D: ${esc(t1d.trend)} · RSI ${esc(t1d.rsi14 ?? '--')} · EMA20 ${esc(t1d.ema20 ?? '--')}<br>
+          4H: ${esc(t4.trend)} · RSI ${esc(t4.rsi14 ?? '--')} · EMA20 ${esc(t4.ema20 ?? '--')} (${esc(t4.dist_from_ema20_atrs ?? '--')} ATR)<br>
+          1H: ${esc(t1h.trend)} · ATR ${esc(t1h.atr14 ?? '--')} (${esc(t1h.atr_pct ?? '--')}%)<br>
+          4H Res: ${esc((t4.resistance_above||[]).join(', ') || '--')}<br>
+          4H Sup: ${esc((t4.support_below||[]).join(', ') || '--')}
         </div>
         <div>
           <strong>L2 Order Book</strong><br>
-          Spread: <strong>${l2.spread_bps} bps</strong> (Slip Buy ${l2.est_buy_slippage_bps} / Sell ${l2.est_sell_slippage_bps} bps)<br>
-          ±1% Depth: Bid ${fmtUsd(l2.bid_depth_1pct_usd)} · Ask ${fmtUsd(l2.ask_depth_1pct_usd)} (${l2.bid_ask_imbalance_1pct}x)<br>
-          Bid Walls: ${(l2.top_bid_walls||[]).map(w=>`${w.px} ($${Math.round(w.usd/1000)}k)`).join(', ') || '--'}<br>
-          Ask Walls: ${(l2.top_ask_walls||[]).map(w=>`${w.px} ($${Math.round(w.usd/1000)}k)`).join(', ') || '--'}
+          Spread: <strong>${esc(l2.spread_bps)} bps</strong> (Slip Buy ${esc(l2.est_buy_slippage_bps)} / Sell ${esc(l2.est_sell_slippage_bps)} bps)<br>
+          ±1% Depth: Bid ${fmtUsd(l2.bid_depth_1pct_usd)} · Ask ${fmtUsd(l2.ask_depth_1pct_usd)} (${esc(l2.bid_ask_imbalance_1pct)}x)<br>
+          Bid Walls: ${esc((l2.top_bid_walls||[]).map(w=>`${w.px} ($${Math.round(w.usd/1000)}k)`).join(', ') || '--')}<br>
+          Ask Walls: ${esc((l2.top_ask_walls||[]).map(w=>`${w.px} ($${Math.round(w.usd/1000)}k)`).join(', ') || '--')}
         </div>
         <div>
           <strong>OI &amp; Funding Crowding</strong><br>
-          OI: ${fmtUsd(cr.oi_usd)} (4h: ${cr.oi_change_4h_pct ?? '--'}% · 24h: ${cr.oi_change_24h_pct ?? '--'}%)<br>
-          HL Funding: <strong>${cr.hl_funding_annual_pct}%/yr</strong><br>
+          OI: ${fmtUsd(cr.oi_usd)} (4h: ${esc(cr.oi_change_4h_pct ?? '--')}% · 24h: ${esc(cr.oi_change_24h_pct ?? '--')}%)<br>
+          HL Funding: <strong>${esc(cr.hl_funding_annual_pct)}%/yr</strong><br>
           Cross-Venue: ${esc(JSON.stringify(cr.cross_venue_funding_annual_pct))}<br>
           Signal: <span class="pill">${esc(cr.crowding_signal)}</span>
         </div>
@@ -1336,11 +1340,13 @@ async function addXAccount() {
   } catch (e) { toast('Error: ' + e.message); }
 }
 
-async function deleteAccount(id, handle) {
-  if (!confirm('Delete @' + handle + '?')) return;
+async function deleteAccount(id) {
+  const a = STATE.x_accounts.find(x => x.id === id);
+  const label = a ? '@' + a.handle : ('#' + id);
+  if (!confirm('Delete ' + label + '?')) return;
   try {
     await api('/accounts/' + id, {method:'DELETE'});
-    toast('Deleted @' + handle);
+    toast('Deleted ' + label);
     await loadDashboard(false);
   } catch (e) { toast('Error: ' + e.message); }
 }
@@ -1373,7 +1379,9 @@ async function toggleWallet(id, active) {
   } catch (e) { toast('Error: ' + e.message); }
 }
 
-async function deleteWallet(id, label) {
+async function deleteWallet(id) {
+  const w = STATE.tracked_wallets.find(x => x.id === id);
+  const label = w ? w.label : ('#' + id);
   if (!confirm('Delete wallet ' + label + '?')) return;
   try {
     await api('/tracked-wallets/' + id, {method:'DELETE'});
@@ -1398,10 +1406,12 @@ async function addToken() {
   } catch (e) { toast('Error: ' + e.message); }
 }
 
-async function moveToken(id, coin, tier, notes) {
+async function moveToken(id, tier) {
+  const t = STATE.token_tiers.find(x => x.id === id);
+  if (!t) return;
   try {
-    await api('/tokens/' + id, {method:'PUT', body:JSON.stringify({coin, tier, notes})});
-    toast(`Moved ${coin} → ${tier}`);
+    await api('/tokens/' + id, {method:'PUT', body:JSON.stringify({coin: t.coin, tier, notes: t.notes || ''})});
+    toast(`Moved ${t.coin} → ${tier}`);
     await loadDashboard(false);
   } catch (e) { toast('Error: ' + e.message); }
 }

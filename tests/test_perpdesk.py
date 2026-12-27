@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import tempfile
 import threading
 import unittest
@@ -12,9 +14,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from perpdesk import cli
 from perpdesk.analytics import (
     analyze_l2_book,
     analyze_timeframe,
@@ -23,9 +26,12 @@ from perpdesk.analytics import (
 )
 from perpdesk.config import Settings
 from perpdesk.db import DEFAULT_RULES, Database
+from perpdesk.hyperliquid import HyperliquidError
 from perpdesk.scheduler import BackgroundScheduler, parse_hhmm_list
 from perpdesk.server import PerpDeskHTTPServer
 from perpdesk.service import PerpDeskService
+from perpdesk.web import render_app_html
+from perpdesk.webhooks import post_webhook
 
 
 class FakeHyperliquidClient:
@@ -718,6 +724,434 @@ class PerpDeskTests(unittest.TestCase):
         self.assertEqual(len(h["resting_orders"]), 1)
         self.assertEqual(h["resting_orders"][0]["side"], "Sell")
         self.assertAlmostEqual(h["resting_orders"][0]["limit_px"], 0.84, places=2)
+
+    def test_fail_closed_auth_and_cli_guard(self) -> None:
+        # 1. Empty token and change-me placeholder fail closed (401)
+        for bad_tok in ("", "change-me-generate-a-long-random-token"):
+            bad_settings = Settings(
+                host="127.0.0.1",
+                port=0,
+                timezone_name="America/New_York",
+                data_dir=Path(self.td.name),
+                db_path=self.db_path,
+                backup_dir=Path(self.td.name) / "backups",
+                api_token=bad_tok,
+                block_ui_on_funnel=True,
+                wallet_address="",
+                wallet_label="test",
+                scheduler_enabled=False,
+                oi_poll_minutes=15,
+                sync_poll_minutes=30,
+            )
+            httpd = PerpDeskHTTPServer(("127.0.0.1", 0), self.service, bad_settings)
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/api/config")
+                self.assertEqual(ctx.exception.code, 401)
+                req = urllib.request.Request(
+                    f"{base}/mcp",
+                    data=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {bad_tok}"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req)
+                self.assertEqual(ctx.exception.code, 401)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+        # 2. CLI serve rejects blank/placeholder/short token
+        old_env = {k: os.environ.get(k) for k in ("PERPDESK_API_TOKEN", "PERPDESK_DATA_DIR", "PERPDESK_DB_PATH")}
+        try:
+            os.environ["PERPDESK_DATA_DIR"] = self.td.name
+            os.environ["PERPDESK_DB_PATH"] = str(self.db_path)
+            for bad_tok in ("", "change-me-12345678901234567890", "short-token"):
+                os.environ["PERPDESK_API_TOKEN"] = bad_tok
+                self.assertEqual(cli.main(["serve"]), 2)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_csrf_dns_rebinding_security_headers_and_multi_funnel(self) -> None:
+        httpd = PerpDeskHTTPServer(("127.0.0.1", 0), self.service, self.settings)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # 1. HTML security headers & CSP
+            with urllib.request.urlopen(f"{base}/") as r:
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(r.headers.get("X-Frame-Options"), "DENY")
+                self.assertEqual(r.headers.get("Referrer-Policy"), "no-referrer")
+                self.assertIn("default-src 'self'", r.headers.get("Content-Security-Policy") or "")
+
+            # 2. Missing X-PerpDesk-UI on mutation -> 403
+            req = urllib.request.Request(
+                f"{base}/ui/api/rules",
+                data=b'{"manual_pause": true}',
+                headers={"Content-Type": "application/json"},
+                method="PUT",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # 3. Non-JSON Content-Type on mutation -> 415
+            req = urllib.request.Request(
+                f"{base}/ui/api/rules",
+                data=b'{"manual_pause": true}',
+                headers={"Content-Type": "text/plain", "X-PerpDesk-UI": "1"},
+                method="PUT",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 415)
+
+            # 4. DNS rebinding Host -> 403
+            req = urllib.request.Request(
+                f"{base}/ui/api/dashboard",
+                headers={"Host": f"evil-rebind.com:{port}"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # 5. Mismatched Origin -> 403
+            req = urllib.request.Request(
+                f"{base}/ui/api/rules",
+                data=b'{"manual_pause": true}',
+                headers={
+                    "Content-Type": "application/json",
+                    "X-PerpDesk-UI": "1",
+                    "Origin": "https://evil.example",
+                },
+                method="PUT",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # 6. Valid same-origin mutation with X-PerpDesk-UI + application/json -> 200
+            req = urllib.request.Request(
+                f"{base}/ui/api/rules",
+                data=b'{"manual_pause": true}',
+                headers={
+                    "Content-Type": "application/json",
+                    "X-PerpDesk-UI": "1",
+                    "Origin": f"http://127.0.0.1:{port}",
+                },
+                method="PUT",
+            )
+            with urllib.request.urlopen(req) as r:
+                self.assertEqual(r.status, 200)
+                self.assertTrue(json.loads(r.read().decode("utf-8"))["manual_pause"])
+
+            # 7. Multiple Tailscale-Funnel-Request headers ('0' and '1') -> 403
+            import http.client
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.putrequest("GET", "/ui/api/dashboard")
+                conn.putheader("Tailscale-Funnel-Request", "0")
+                conn.putheader("Tailscale-Funnel-Request", "1")
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+            finally:
+                conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_input_validation_and_web_onclick_safety(self) -> None:
+        # insert_signal rejects non-numeric entry_px and invalid side/status
+        with self.assertRaises(ValueError):
+            self.db.insert_signal({"coin": "BTC", "side": "long", "entry_px": "<img onerror=alert(1)>"})
+        with self.assertRaises(ValueError):
+            self.db.insert_signal({"coin": "BTC", "side": "moon"})
+        with self.assertRaises(ValueError):
+            self.db.insert_signal({"coin": "BTC", "side": "long", "status": "bogus"})
+
+        # update_rules rejects string / NaN / bool-for-int
+        with self.assertRaises(ValueError):
+            self.db.update_rules({"standard_risk_pct": "2.0"})
+        with self.assertRaises(ValueError):
+            self.db.update_rules({"standard_risk_pct": float("nan")})
+        with self.assertRaises(ValueError):
+            self.db.update_rules({"max_open_positions": True})
+
+        # set_user_wallet rejects malformed non-hex address
+        with self.assertRaises(ValueError):
+            self.db.set_user_wallet({"label": "bad", "address": "0x" + "z" * 40})
+
+        # Web UI HTML contains no string-quoted args in inline deleteAccount/deleteWallet/moveToken handlers
+        html = render_app_html()
+        for fn in ("deleteAccount(", "deleteWallet(", "moveToken("):
+            idx = 0
+            while True:
+                pos = html.find(f'onclick="{fn}', idx)
+                if pos == -1:
+                    break
+                end = html.find('"', pos + 9)
+                call = html[pos + 9 : end]
+                self.assertNotIn("${esc(", call, f"Unsafe escaped string arg in {call}")
+                idx = end + 1
+
+    def test_mcp_batch_cap_and_webhook_https_only(self) -> None:
+        httpd = PerpDeskHTTPServer(("127.0.0.1", 0), self.service, self.settings)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            batch = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(21)]
+            req = urllib.request.Request(
+                f"{base}/mcp",
+                data=json.dumps(batch).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer super-secret-test-token",
+                },
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 400)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        res = post_webhook("http://example.invalid/hook", {"ok": True}, secret="abc")
+        self.assertFalse(res["sent"])
+        self.assertEqual(res["reason"], "webhook_url_must_be_https")
+
+    def test_db_v1_migration_fks_oi_index_and_backup_perms(self) -> None:
+        legacy_path = Path(self.td.name) / "legacy_v0.db"
+        conn = sqlite3.connect(str(legacy_path))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE tracked_wallets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    label TEXT NOT NULL,
+                    address TEXT UNIQUE NOT NULL,
+                    linked_handle TEXT NOT NULL DEFAULT '',
+                    confirmed INTEGER NOT NULL DEFAULT 0,
+                    wallet_kind TEXT NOT NULL DEFAULT 'perp',
+                    min_change_pct REAL NOT NULL DEFAULT 25.0,
+                    min_notional_usd REAL NOT NULL DEFAULT 25000.0,
+                    notes TEXT NOT NULL DEFAULT '',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    last_state_json TEXT NOT NULL DEFAULT '{}',
+                    last_checked_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE wallet_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_ms INTEGER NOT NULL,
+                    wallet_id INTEGER NOT NULL,
+                    wallet_label TEXT NOT NULL,
+                    linked_handle TEXT NOT NULL DEFAULT '',
+                    confirmed INTEGER NOT NULL DEFAULT 0,
+                    coin TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    side TEXT NOT NULL DEFAULT '',
+                    details_json TEXT NOT NULL,
+                    seen_by_grok INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE signals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    coin TEXT NOT NULL,
+                    dex TEXT NOT NULL DEFAULT '',
+                    side TEXT NOT NULL,
+                    sources_json TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT '',
+                    entry_style TEXT NOT NULL DEFAULT 'market',
+                    entry_px REAL,
+                    add_px REAL,
+                    stop_px REAL,
+                    tp1_px REAL,
+                    tp2_px REAL,
+                    recommended_size REAL,
+                    planned_risk_usd REAL,
+                    planned_risk_pct REAL,
+                    status TEXT NOT NULL DEFAULT 'surfaced',
+                    thesis TEXT NOT NULL DEFAULT '',
+                    ta_summary TEXT NOT NULL DEFAULT '',
+                    liquidity_json TEXT NOT NULL DEFAULT '{}',
+                    warnings_json TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE TABLE trades (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trade_key TEXT UNIQUE NOT NULL,
+                    coin TEXT NOT NULL,
+                    dex TEXT NOT NULL DEFAULT '',
+                    direction TEXT NOT NULL,
+                    start_ts_ms INTEGER NOT NULL,
+                    end_ts_ms INTEGER NOT NULL,
+                    start_et TEXT NOT NULL,
+                    end_et TEXT NOT NULL,
+                    entry_avg REAL NOT NULL,
+                    exit_avg REAL NOT NULL,
+                    max_size REAL NOT NULL,
+                    hold_hours REAL NOT NULL,
+                    net_ex_funding REAL NOT NULL,
+                    funding REAL NOT NULL,
+                    net_incl_funding REAL NOT NULL,
+                    fees REAL NOT NULL DEFAULT 0.0,
+                    entry_fills_count INTEGER NOT NULL DEFAULT 1,
+                    averaged_into_loss INTEGER NOT NULL DEFAULT 0,
+                    credit TEXT NOT NULL DEFAULT 'Unassigned',
+                    category TEXT NOT NULL DEFAULT '',
+                    execution_tag TEXT NOT NULL DEFAULT '',
+                    signal_id INTEGER,
+                    why_takeaway TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE oi_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_ms INTEGER NOT NULL,
+                    coin TEXT NOT NULL,
+                    dex TEXT NOT NULL DEFAULT '',
+                    mark_px REAL,
+                    open_interest REAL,
+                    oi_usd REAL,
+                    funding_hourly REAL,
+                    day_ntl_vlm REAL,
+                    max_leverage REAL
+                );
+                INSERT INTO tracked_wallets(id, label, address, updated_at)
+                VALUES (1, 'Valid', '0x1111111111111111111111111111111111111111', '2026-12-20T00:00:00Z');
+                INSERT INTO wallet_events(ts_ms, wallet_id, wallet_label, coin, event_type, details_json, created_at)
+                VALUES (1000, 1, 'Valid', 'BTC', 'open', '{}', '2026-12-20T00:00:00Z'),
+                       (2000, 999, 'Orphan', 'ETH', 'open', '{}', '2026-12-20T00:00:00Z');
+                INSERT INTO trades(trade_key, coin, direction, start_ts_ms, end_ts_ms, start_et, end_et,
+                    entry_avg, exit_avg, max_size, hold_hours, net_ex_funding, funding, net_incl_funding,
+                    signal_id, created_at, updated_at)
+                VALUES ('k1', 'BTC', 'Long', 1000, 2000, 's', 'e', 1, 2, 1, 1, 1, 0, 1, 888, 't', 't');
+                INSERT INTO oi_snapshots(ts_ms, coin, mark_px, oi_usd)
+                VALUES (100000, 'BTC', 50000, 1000), (100000, 'btc', 50500, 2000);
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        mig = Database(legacy_path)
+        c = sqlite3.connect(str(legacy_path))
+        try:
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(c.execute("PRAGMA foreign_key_check").fetchall(), [])
+            # Orphaned wallet_id and signal_id were nulled out
+            self.assertEqual(c.execute("SELECT wallet_id FROM wallet_events WHERE ts_ms=2000").fetchone()[0], None)
+            self.assertEqual(c.execute("SELECT wallet_id FROM wallet_events WHERE ts_ms=1000").fetchone()[0], 1)
+            self.assertEqual(c.execute("SELECT signal_id FROM trades WHERE trade_key='k1'").fetchone()[0], None)
+            # Duplicate oi_snapshots collapsed to latest row
+            oi_rows = c.execute("SELECT oi_usd FROM oi_snapshots").fetchall()
+            self.assertEqual(oi_rows, [(2000.0,)])
+            # EXPLAIN QUERY PLAN for get_oi_reference uses a COLLATE NOCASE index (no full SCAN)
+            plan = c.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM oi_snapshots WHERE coin = ? COLLATE NOCASE AND ts_ms BETWEEN ? AND ? ORDER BY ABS(ts_ms - ?) ASC LIMIT 1",
+                ("BTC", 0, 200000, 100000),
+            ).fetchall()
+            plan_txt = " ".join(str(r) for r in plan)
+            self.assertIn("SEARCH oi_snapshots USING INDEX", plan_txt)
+            self.assertTrue(
+                "idx_oi_coin_nocase_ts" in plan_txt or "idx_oi_unique_coin_ts" in plan_txt,
+                plan_txt,
+            )
+        finally:
+            c.close()
+
+        # Deleting tracked wallet nulls wallet_events.wallet_id via ON DELETE SET NULL
+        self.assertTrue(mig.delete_tracked_wallet(1))
+        ev_after = mig.list_wallet_events(unseen_only=False)
+        self.assertEqual(len(ev_after), 2)
+        self.assertTrue(all(e["wallet_id"] is None for e in ev_after))
+
+        # create_backup creates 0600 .db.gz with no leftover .tmp/.db files
+        bdir = Path(self.td.name) / "btest"
+        gz = mig.create_backup(bdir)
+        self.assertTrue(gz.exists())
+        self.assertEqual(stat.S_IMODE(gz.stat().st_mode), 0o600)
+        self.assertEqual([p.name for p in bdir.iterdir()], [gz.name])
+
+    def test_poll_wallets_aborts_on_partial_dex_error_and_sync_signal_matching(self) -> None:
+        # 1. Partial dex outage must not emit false close events
+        w = self.db.upsert_tracked_wallet(
+            {
+                "label": "Trader",
+                "address": "0x2222222222222222222222222222222222222222",
+                "confirmed": True,
+            }
+        )
+        self.db.update_wallet_snapshot(
+            w["id"],
+            {"positions": {"BTC": {"szi": 1.0, "entry_px": 50000.0, "notional_usd": 50000.0}}},
+        )
+
+        class FailingDexHL(FakeHyperliquidClient):
+            def get_perp_state(self, address: str, dex: str = "") -> dict[str, Any]:
+                if dex == "xyz":
+                    raise HyperliquidError("transient 503")
+                return {"assetPositions": []}
+
+        svc = PerpDeskService(self.db, FailingDexHL(), self.settings)
+        events = svc.poll_tracked_wallets()
+        self.assertEqual(events, [])
+        self.assertEqual(self.db.list_wallet_events(unseen_only=False), [])
+        # Snapshot preserved!
+        saved = json.loads(self.db.list_tracked_wallets()[0]["last_state_json"])
+        self.assertIn("BTC", saved["positions"])
+
+        # 2. sync_journal ignores passed/expired and >72h signals, matches recent surfaced signal
+        now_dt = datetime.now(timezone.utc)
+        now_ms = int(now_dt.timestamp() * 1000)
+        old_iso = (now_dt - timedelta(hours=96)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recent_iso = (now_dt - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        sig_old = self.db.insert_signal({"coin": "ZEC", "side": "long", "sources": ["old_src"], "status": "surfaced"})
+        sig_passed = self.db.insert_signal({"coin": "ZEC", "side": "long", "sources": ["passed_src"], "status": "passed"})
+        sig_good = self.db.insert_signal({"coin": "ZEC", "side": "long", "sources": ["good_src"], "status": "surfaced"})
+        c = sqlite3.connect(str(self.db_path))
+        try:
+            c.execute("UPDATE signals SET created_at=? WHERE id=?", (old_iso, sig_old["id"]))
+            c.execute("UPDATE signals SET created_at=? WHERE id=?", (recent_iso, sig_passed["id"]))
+            c.execute("UPDATE signals SET created_at=? WHERE id=?", (recent_iso, sig_good["id"]))
+            c.commit()
+        finally:
+            c.close()
+
+        class TimedHL(FakeHyperliquidClient):
+            def get_user_fills_by_time(self, address: str, start_time_ms: int, end_time_ms: int | None = None):
+                return [
+                    {"coin": "ZEC", "side": "B", "sz": "1.0", "px": "650.0", "fee": "0.1", "closedPnl": "0", "time": now_ms - 3600_000, "tid": 1},
+                    {"coin": "ZEC", "side": "A", "sz": "1.0", "px": "670.0", "fee": "0.1", "closedPnl": "20.0", "time": now_ms - 60_000, "tid": 2},
+                ]
+
+            def get_user_funding(self, address: str, start_time_ms: int):
+                return []
+
+        self.db.update_rules({"journal_start_ts_ms": 1})
+        sync_svc = PerpDeskService(self.db, TimedHL(), self.settings)
+        res = sync_svc.sync_journal()
+        self.assertEqual(res["newly_added_count"], 1)
+        tr = res["newly_added"][0]
+        self.assertEqual(tr["signal_id"], sig_good["id"])
+        self.assertEqual(tr["credit"], "good_src")
 
 
 if __name__ == "__main__":
