@@ -1277,13 +1277,15 @@ class PerpDeskService:
             self._record_webhook_result("last_scan", res)
             return res
 
-        alerts = self.get_wallet_alerts(mark_seen=True, refresh_now=False)
+        # Trigger-only payload: Grok fetches scan config + wallet alerts live via MCP
+        # (get_scan_config / get_wallet_alerts). Alerts are NOT marked seen here; they
+        # stay unseen until Grok calls get_wallet_alerts(mark_seen=true).
         payload = {
             "event": "perpdesk_signal_scan",
             "slot_et": slot,
             "triggered_at_et": datetime.now(self.settings.tz).strftime("%Y-%m-%d %H:%M ET"),
-            "scan_config": cfg,
-            "wallet_alerts": alerts["alerts"],
+            "unseen_wallet_alerts_count": int(cfg.get("unseen_wallet_alerts_count") or 0),
+            "fetch_via_mcp": ["get_scan_config", "get_wallet_alerts"],
         }
         res = post_webhook(
             url,
@@ -1312,19 +1314,18 @@ class PerpDeskService:
             self._record_webhook_result("last_journal", res)
             return res
 
+        # Trigger-only payload (no embedded trades/scoreboard) to stay well under
+        # Grok webhook body limits. Compact trade IDs let Grok fetch details via MCP.
+        new_ids = [t.get("id") for t in sync_res.get("newly_added", []) if t.get("id") is not None]
         payload: dict[str, Any] = {
             "event": "perpdesk_daily_journal",
             "slot_et": slot,
             "triggered_at_et": now_et.strftime("%Y-%m-%d %H:%M ET"),
             "is_sunday_scoreboard": is_sunday or force,
             "newly_added_count": sync_res.get("newly_added_count", 0),
-            "newly_added": sync_res.get("newly_added", []),
+            "newly_added_trade_ids": new_ids[:100],
+            "fetch_via_mcp": ["get_scoreboard", "sync_journal"],
         }
-        if is_sunday or force:
-            sb = self.get_scoreboard()
-            sb = dict(sb)
-            sb["trades"] = sb.get("trades", [])[:10]
-            payload["scoreboard"] = sb
 
         res = post_webhook(
             url,

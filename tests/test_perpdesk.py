@@ -393,6 +393,25 @@ class PerpDeskTests(unittest.TestCase):
         self.assertEqual(captured[0][1]["authorization"], "Bearer scan-sec-123")
         self.assertIn("x-perpdesk-signature", captured[0][1])
         self.assertEqual(captured[0][2]["event"], "perpdesk_signal_scan")
+        # Trigger-only: no embedded config/alerts, small body, alerts left unseen
+        self.assertNotIn("scan_config", captured[0][2])
+        self.assertNotIn("wallet_alerts", captured[0][2])
+        self.assertLess(len(json.dumps(captured[0][2])), 1024)
+        self.db.insert_wallet_event({"ts_ms": 1, "wallet_label": "w", "coin": "BTC", "event_type": "open", "side": "long"})
+        unseen_before = len(self.db.list_wallet_events(unseen_only=True, limit=50))
+        self.assertGreaterEqual(unseen_before, 1)
+        svc.trigger_scan_webhook(slot="07:30", force=True, opener=fake_opener)
+        self.assertEqual(len(self.db.list_wallet_events(unseen_only=True, limit=50)), unseen_before)
+        captured.pop()
+
+        # Journal push is trigger-only too
+        jres = svc.trigger_journal_webhook(slot="06:30", force=True, opener=fake_opener)
+        self.assertTrue(jres["sent"])
+        jbody = captured.pop()[2]
+        self.assertEqual(jbody["event"], "perpdesk_daily_journal")
+        self.assertNotIn("newly_added", jbody)
+        self.assertNotIn("scoreboard", jbody)
+        self.assertIn("newly_added_trade_ids", jbody)
 
         # Manual pause skips scheduled push (zero waste)
         self.db.update_rules({"manual_pause": True})
