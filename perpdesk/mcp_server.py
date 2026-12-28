@@ -126,12 +126,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "Recommended: read with mark_seen=false, then call again with mark_seen_ids=[ids you read] to "
             "acknowledge exactly those alerts. include_seen=true and/or lookback_hours (1-720, default 24) "
             "re-read recent alerts including already-seen ones (never marks). Legacy mark_seen=true without "
-            "IDs claims all unseen alerts. Pass refresh_now=true to force an immediate live check."
+            "IDs claims all unseen alerts (default false). Pass refresh_now=true to force an immediate live check."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mark_seen": {"type": "boolean", "default": True},
+                "mark_seen": {"type": "boolean", "default": False},
                 "refresh_now": {"type": "boolean", "default": False},
                 "mark_seen_ids": {"type": "array", "items": {"type": "integer"}},
                 "include_seen": {"type": "boolean", "default": False},
@@ -319,7 +319,7 @@ class MCPHandler:
         if name == "get_wallet_alerts":
             lb = args.get("lookback_hours")
             return s.get_wallet_alerts(
-                mark_seen=bool(args.get("mark_seen", True)),
+                mark_seen=bool(args.get("mark_seen", False)),
                 refresh_now=bool(args.get("refresh_now", False)),
                 include_seen=bool(args.get("include_seen", False)),
                 lookback_hours=float(lb) if lb is not None else None,

@@ -1164,6 +1164,41 @@ class PerpDeskTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(gz.stat().st_mode), 0o600)
         self.assertEqual([p.name for p in bdir.iterdir()], [gz.name])
 
+    def test_poll_wallets_ignores_price_drift_and_transient_close(self) -> None:
+        w = self.db.upsert_tracked_wallet(
+            {"label": "Whale", "address": "0x3333333333333333333333333333333333333333", "confirmed": True}
+        )
+        btc = {"szi": 40.0, "entry_px": 53000.0, "notional_usd": 1_800_000.0}
+        self.db.update_wallet_snapshot(w["id"], {"positions": {"BTC": dict(btc)}})
+        state = {"positions": [{"coin": "BTC", "szi": "40.0", "entryPx": "53000", "positionValue": "1900000"}]}
+
+        class ScriptedHL(FakeHyperliquidClient):
+            def get_perp_state(self, address: str, dex: str = "") -> dict[str, Any]:
+                if dex:
+                    return {"assetPositions": []}
+                return {"assetPositions": [{"position": p} for p in state["positions"]]}
+
+        svc = PerpDeskService(self.db, ScriptedHL(), self.settings)
+        # 1. Same szi, notional moved $100k on price -> no size alert
+        self.assertEqual(svc.poll_tracked_wallets(), [])
+        # 2. Transient empty response -> no close yet; position reappears -> no open/close at all
+        state["positions"] = []
+        self.assertEqual(svc.poll_tracked_wallets(), [])
+        state["positions"] = [{"coin": "BTC", "szi": "40.0", "entryPx": "53000", "positionValue": "1900000"}]
+        self.assertEqual(svc.poll_tracked_wallets(), [])
+        # 3. Real size change on szi still alerts
+        state["positions"] = [{"coin": "BTC", "szi": "20.0", "entryPx": "53000", "positionValue": "950000"}]
+        ev = svc.poll_tracked_wallets()
+        self.assertEqual([e["event_type"] for e in ev], ["size_decrease"])
+        # 4. Real close alerts only after persisting across two polls
+        state["positions"] = []
+        self.assertEqual(svc.poll_tracked_wallets(), [])
+        ev = svc.poll_tracked_wallets()
+        self.assertEqual([e["event_type"] for e in ev], ["close"])
+        # 5. mark_seen now defaults to False (read never consumes)
+        self.assertEqual(svc.get_wallet_alerts()["count"], 2)
+        self.assertEqual(svc.get_wallet_alerts()["unseen_remaining"], 2)
+
     def test_poll_wallets_aborts_on_partial_dex_error_and_sync_signal_matching(self) -> None:
         # 1. Partial dex outage must not emit false close events
         w = self.db.upsert_tracked_wallet(

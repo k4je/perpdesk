@@ -935,12 +935,20 @@ class PerpDeskService:
 
             if not is_baseline:
                 prev_pos = prev.get("positions") or {}
+                prev_pending = prev.get("pending_closes") or {}
+                pending_closes: dict[str, Any] = {}
                 min_pct = float(w.get("min_change_pct") or 25.0)
                 min_usd = float(w.get("min_notional_usd") or 25000.0)
                 all_coins = set(prev_pos.keys()) | set(cur_positions.keys())
                 for coin in all_coins:
                     old = prev_pos.get(coin)
                     cur = cur_positions.get(coin)
+                    if old is not None and cur is None and coin not in prev_pending:
+                        # First poll where the position is missing: could be a transient/empty
+                        # API response. Carry it forward and only alert if still gone next poll.
+                        pending_closes[coin] = {"first_missing_ms": now_ms}
+                        cur_positions[coin] = old
+                        continue
                     if old is None and cur is not None:
                         if cur["notional_usd"] >= min_usd or bool(w["confirmed"]):
                             ev = self.db.insert_wallet_event(
@@ -969,7 +977,11 @@ class PerpDeskService:
                                     "coin": coin,
                                     "event_type": "close",
                                     "side": "Long" if old["szi"] > 0 else "Short",
-                                    "details": {"previous": old},
+                                    "details": {
+                                        "previous": old,
+                                        "confirmed_after_ms": now_ms
+                                        - int((prev_pending.get(coin) or {}).get("first_missing_ms") or now_ms),
+                                    },
                                 }
                             )
                             new_events.append(ev)
@@ -990,9 +1002,13 @@ class PerpDeskService:
                             )
                             new_events.append(ev)
                         else:
+                            # Size alerts are driven by szi (contracts), never by notional drift from price.
                             delta_sz = abs(cur["szi"]) - abs(old["szi"])
+                            if abs(delta_sz) <= 1e-9 * max(1.0, abs(old["szi"])):
+                                continue
                             pct = (abs(delta_sz) / abs(old["szi"])) * 100.0 if abs(old["szi"]) > 0 else 0.0
-                            delta_usd = abs(cur["notional_usd"] - old.get("notional_usd", 0))
+                            mark_px = (cur["notional_usd"] / abs(cur["szi"])) if abs(cur["szi"]) > 0 else 0.0
+                            delta_usd = abs(delta_sz) * mark_px
                             if pct >= min_pct or delta_usd >= min_usd:
                                 ev = self.db.insert_wallet_event(
                                     {
@@ -1014,14 +1030,17 @@ class PerpDeskService:
                                 )
                                 new_events.append(ev)
 
-            self.db.update_wallet_snapshot(w["id"], {"positions": cur_positions})
+            snapshot: dict[str, Any] = {"positions": cur_positions}
+            if not is_baseline and pending_closes:
+                snapshot["pending_closes"] = pending_closes
+            self.db.update_wallet_snapshot(w["id"], snapshot)
 
         return new_events
 
     def get_wallet_alerts(
         self,
         *,
-        mark_seen: bool = True,
+        mark_seen: bool = False,
         refresh_now: bool = False,
         include_seen: bool = False,
         lookback_hours: float | None = None,
