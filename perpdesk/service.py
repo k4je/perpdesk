@@ -1018,14 +1018,86 @@ class PerpDeskService:
 
         return new_events
 
-    def get_wallet_alerts(self, *, mark_seen: bool = True, refresh_now: bool = False) -> dict[str, Any]:
+    def get_wallet_alerts(
+        self,
+        *,
+        mark_seen: bool = True,
+        refresh_now: bool = False,
+        include_seen: bool = False,
+        lookback_hours: float | None = None,
+        mark_seen_ids: list[Any] | None = None,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        """Wallet alerts.
+
+        Recommended flow: read with mark_seen=false, then acknowledge exactly what was read
+        with mark_seen_ids=[...] so alerts arriving in between are never consumed unread.
+        include_seen / lookback_hours re-read recent alerts (never marks anything).
+        Legacy mark_seen=true (no IDs) atomically claims all unseen alerts.
+        """
+        limit = max(1, min(int(limit or 30), 200))
+        if mark_seen_ids is not None:
+            if not isinstance(mark_seen_ids, list):
+                raise ValueError("mark_seen_ids must be a list of alert IDs")
+            ids: list[int] = []
+            for v in mark_seen_ids[:500]:
+                try:
+                    iv = int(v)
+                except (TypeError, ValueError):
+                    raise ValueError(f"Invalid alert id: {v!r}")
+                if iv > 0:
+                    ids.append(iv)
+            marked = self.db.mark_wallet_events_seen(ids)
+            return {
+                "marked_seen_ids": ids,
+                "marked_count": marked,
+                "unseen_remaining": self.db.count_wallet_events(unseen_only=True),
+            }
         if refresh_now:
             self.poll_tracked_wallets()
+        if include_seen or lookback_hours:
+            hours = float(lookback_hours or 24)
+            hours = max(1.0, min(hours, 720.0))
+            since_ms = int(time.time() * 1000 - hours * 3600 * 1000)
+            events = self.db.list_wallet_events(unseen_only=not include_seen, limit=limit, since_ts_ms=since_ms)
+            return {
+                "alerts": events,
+                "count": len(events),
+                "lookback_hours": hours,
+                "include_seen": bool(include_seen),
+                "total_in_window": self.db.count_wallet_events(unseen_only=not include_seen, since_ts_ms=since_ms),
+                "unseen_remaining": self.db.count_wallet_events(unseen_only=True),
+            }
         if mark_seen:
-            events = self.db.claim_unseen_wallet_events(limit=30)
+            events = self.db.claim_unseen_wallet_events(limit=limit)
         else:
-            events = self.db.list_wallet_events(unseen_only=True, limit=30)
-        return {"alerts": events, "count": len(events)}
+            events = self.db.list_wallet_events(unseen_only=True, limit=limit)
+        return {
+            "alerts": events,
+            "count": len(events),
+            "unseen_remaining": self.db.count_wallet_events(unseen_only=True),
+        }
+
+    # --- Journal Push Cursor ---
+
+    def _journal_push_state(self) -> dict[str, Any]:
+        st = self.db.get_setting("journal_push_state", {}) or {}
+        return st if isinstance(st, dict) else {}
+
+    def _journal_push_extras(self) -> dict[str, Any]:
+        """Trades covered by the last journal push + trades added since (not yet pushed)."""
+        st = self._journal_push_state()
+        last_ids = [int(i) for i in (st.get("trade_ids") or [])]
+        cursor = int(st.get("last_trade_id") or 0)
+        return {
+            "last_journal_push": {
+                "pushed_at": st.get("pushed_at"),
+                "slot_et": st.get("slot_et"),
+                "trade_ids": last_ids,
+                "trades": self.db.list_trades_by_ids(last_ids),
+            },
+            "unpushed_trades": self.db.list_trades_after_id(cursor, limit=100),
+        }
 
     # --- Journal Auto-Sync & Scoreboard ---
 
@@ -1090,6 +1162,7 @@ class PerpDeskService:
             "synced_count": len(rolled),
             "newly_added_count": len(newly_added),
             "newly_added": newly_added,
+            **self._journal_push_extras(),
         }
 
     def tag_trade(self, trade_id: int, patch: dict[str, Any]) -> dict[str, Any]:
@@ -1284,7 +1357,7 @@ class PerpDeskService:
             "event": "perpdesk_signal_scan",
             "slot_et": slot,
             "triggered_at_et": datetime.now(self.settings.tz).strftime("%Y-%m-%d %H:%M ET"),
-            "unseen_wallet_alerts_count": int(cfg.get("unseen_wallet_alerts_count") or 0),
+            "unseen_wallet_alerts_count": self.db.count_wallet_events(unseen_only=True),
             "fetch_via_mcp": ["get_scan_config", "get_wallet_alerts"],
         }
         res = post_webhook(
@@ -1307,7 +1380,11 @@ class PerpDeskService:
         sync_res = self.sync_journal()
         now_et = datetime.now(self.settings.tz)
         is_sunday = now_et.weekday() == 6
-        has_new = int(sync_res.get("newly_added_count") or 0) > 0
+        # Report every trade added since the previous successful journal push (not just
+        # what this push's own sync added; the 30m background sync usually gets there first).
+        prev_cursor = int(self._journal_push_state().get("last_trade_id") or 0)
+        pending = self.db.list_trades_after_id(prev_cursor, limit=100)
+        has_new = len(pending) > 0
 
         if not force and not has_new and not is_sunday:
             res = {"sent": False, "slot": slot, "skipped": True, "reason": "no_new_closed_trades"}
@@ -1316,15 +1393,16 @@ class PerpDeskService:
 
         # Trigger-only payload (no embedded trades/scoreboard) to stay well under
         # Grok webhook body limits. Compact trade IDs let Grok fetch details via MCP.
-        new_ids = [t.get("id") for t in sync_res.get("newly_added", []) if t.get("id") is not None]
+        new_ids = [int(t["id"]) for t in pending]
         payload: dict[str, Any] = {
             "event": "perpdesk_daily_journal",
             "slot_et": slot,
             "triggered_at_et": now_et.strftime("%Y-%m-%d %H:%M ET"),
             "is_sunday_scoreboard": is_sunday or force,
-            "newly_added_count": sync_res.get("newly_added_count", 0),
-            "newly_added_trade_ids": new_ids[:100],
-            "fetch_via_mcp": ["get_scoreboard", "sync_journal"],
+            "newly_added_count": len(new_ids),
+            "newly_added_trade_ids": new_ids,
+            "since_trade_id": prev_cursor,
+            "fetch_via_mcp": ["sync_journal", "get_scoreboard"],
         }
 
         res = post_webhook(
@@ -1333,7 +1411,18 @@ class PerpDeskService:
             secret=self.settings.journal_webhook_secret,
             opener=opener,
         )
+        if res.get("sent"):
+            self.db.set_setting(
+                "journal_push_state",
+                {
+                    "last_trade_id": max(new_ids) if new_ids else prev_cursor,
+                    "trade_ids": new_ids,
+                    "pushed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "slot_et": slot,
+                },
+            )
         res["slot"] = slot
+        res["trade_ids"] = new_ids
         self._record_webhook_result("last_journal", res)
         return res
 

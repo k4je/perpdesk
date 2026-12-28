@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import dataclasses
+import time
 import os
 import sqlite3
 import stat
@@ -432,6 +434,60 @@ class PerpDeskTests(unittest.TestCase):
         out2 = sched.check_scheduled_webhooks(t1)
         self.assertEqual(len(out1), 1)
         self.assertEqual(len(out2), 0)  # deduped!
+
+    def test_wallet_alert_ack_by_id_and_lookback(self) -> None:
+        now_ms = int(time.time() * 1000)
+        e1 = self.db.insert_wallet_event({"ts_ms": now_ms - 1000, "wallet_label": "w", "coin": "BTC", "event_type": "open"})
+        e2 = self.db.insert_wallet_event({"ts_ms": now_ms - 500, "wallet_label": "w", "coin": "ETH", "event_type": "close"})
+        read = self.service.get_wallet_alerts(mark_seen=False)
+        self.assertEqual(read["count"], 2)
+        # Alert arrives between read and ack; must NOT be consumed
+        self.db.insert_wallet_event({"ts_ms": now_ms, "wallet_label": "w", "coin": "SOL", "event_type": "open"})
+        ack = self.service.get_wallet_alerts(mark_seen_ids=[a["id"] for a in read["alerts"]])
+        self.assertEqual(ack["marked_count"], 2)
+        self.assertEqual(ack["unseen_remaining"], 1)
+        # Lookback re-reads seen alerts without marking
+        lb = self.service.get_wallet_alerts(include_seen=True, lookback_hours=24)
+        self.assertEqual(lb["count"], 3)
+        self.assertEqual(lb["total_in_window"], 3)
+        self.assertEqual(lb["unseen_remaining"], 1)
+        self.assertEqual({e1["id"], e2["id"]} & {a["id"] for a in lb["alerts"]}, {e1["id"], e2["id"]})
+        with self.assertRaises(ValueError):
+            self.service.get_wallet_alerts(mark_seen_ids=["x"])
+
+    def test_journal_push_covers_presynced_trades(self) -> None:
+        captured: list[dict] = []
+
+        class FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"success":true}'
+
+        def fake_opener(req, timeout=30):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return FakeResp()
+
+        self.service.settings = dataclasses.replace(
+            self.service.settings, journal_webhook_url="https://example.invalid/journal", journal_webhook_secret="s"
+        )
+        self.db.update_rules({"journal_start_ts_ms": 1})
+        # Background sync adds trades BEFORE the push
+        pre = self.service.sync_journal()
+        self.assertEqual(pre["newly_added_count"], 2)
+        ids = sorted(t["id"] for t in pre["newly_added"])
+        res = self.service.trigger_journal_webhook(slot="06:30", force=True, opener=fake_opener)
+        self.assertTrue(res["sent"])
+        self.assertEqual(sorted(captured[-1]["newly_added_trade_ids"]), ids)
+        self.assertEqual(captured[-1]["newly_added_count"], 2)
+        # sync_journal afterwards returns the pushed trades in full
+        after = self.service.sync_journal()
+        self.assertEqual(after["newly_added_count"], 0)
+        self.assertEqual(sorted(t["id"] for t in after["last_journal_push"]["trades"]), ids)
+        self.assertEqual(after["unpushed_trades"], [])
+        # Next push has nothing new (cursor advanced)
+        self.service.trigger_journal_webhook(slot="06:30", force=True, opener=fake_opener)
+        self.assertEqual(captured[-1]["newly_added_trade_ids"], [])
 
     def test_fill_rollup_and_scoreboard(self) -> None:
         # Set journal_start_ts_ms to 0 for test fills

@@ -1135,30 +1135,63 @@ class Database:
             finally:
                 conn.close()
 
-    def list_wallet_events(self, *, unseen_only: bool = True, limit: int = 30) -> list[dict[str, Any]]:
+    def list_wallet_events(
+        self, *, unseen_only: bool = True, limit: int = 30, since_ts_ms: int | None = None
+    ) -> list[dict[str, Any]]:
         with self._lock:
             conn = self._connect()
             try:
                 sql = "SELECT * FROM wallet_events"
+                where: list[str] = []
+                params: list[Any] = []
                 if unseen_only:
-                    sql += " WHERE seen_by_grok = 0"
+                    where.append("seen_by_grok = 0")
+                if since_ts_ms is not None:
+                    where.append("ts_ms >= ?")
+                    params.append(int(since_ts_ms))
+                if where:
+                    sql += " WHERE " + " AND ".join(where)
                 sql += " ORDER BY ts_ms DESC LIMIT ?"
-                rows = [dict(r) for r in conn.execute(sql, (int(limit),)).fetchall()]
+                params.append(int(limit))
+                rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
                 for r in rows:
                     r["details"] = json.loads(r.pop("details_json", "{}") or "{}")
                 return rows
             finally:
                 conn.close()
 
-    def mark_wallet_events_seen(self, event_ids: list[int]) -> None:
+    def mark_wallet_events_seen(self, event_ids: list[int]) -> int:
+        """Mark only the given wallet event IDs seen. Returns how many were newly marked."""
         if not event_ids:
-            return
+            return 0
         with self._lock:
             conn = self._connect()
             try:
                 placeholders = ",".join("?" for _ in event_ids)
-                conn.execute(f"UPDATE wallet_events SET seen_by_grok=1 WHERE id IN ({placeholders})", event_ids)
+                cur = conn.execute(
+                    f"UPDATE wallet_events SET seen_by_grok=1 WHERE seen_by_grok=0 AND id IN ({placeholders})",
+                    [int(i) for i in event_ids],
+                )
                 conn.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                conn.close()
+
+    def count_wallet_events(self, *, unseen_only: bool = True, since_ts_ms: int | None = None) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                sql = "SELECT COUNT(*) FROM wallet_events"
+                where: list[str] = []
+                params: list[Any] = []
+                if unseen_only:
+                    where.append("seen_by_grok = 0")
+                if since_ts_ms is not None:
+                    where.append("ts_ms >= ?")
+                    params.append(int(since_ts_ms))
+                if where:
+                    sql += " WHERE " + " AND ".join(where)
+                return int(conn.execute(sql, params).fetchone()[0])
             finally:
                 conn.close()
 
@@ -1368,6 +1401,32 @@ class Database:
                     rows = conn.execute(
                         "SELECT * FROM trades ORDER BY end_ts_ms DESC, id DESC LIMIT ?", (int(limit),)
                     ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def list_trades_after_id(self, after_id: int, limit: int = 100) -> list[dict[str, Any]]:
+        """Trades inserted after a given trade ID (IDs are autoincrement = insertion order)."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM trades WHERE id > ? ORDER BY id ASC LIMIT ?", (int(after_id), int(limit))
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def list_trades_by_ids(self, ids: list[int]) -> list[dict[str, Any]]:
+        if not ids:
+            return []
+        with self._lock:
+            conn = self._connect()
+            try:
+                placeholders = ",".join("?" for _ in ids)
+                rows = conn.execute(
+                    f"SELECT * FROM trades WHERE id IN ({placeholders}) ORDER BY id ASC", [int(i) for i in ids]
+                ).fetchall()
                 return [dict(r) for r in rows]
             finally:
                 conn.close()

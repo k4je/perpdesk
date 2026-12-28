@@ -123,13 +123,20 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "get_wallet_alerts",
         "description": (
             "Fetch newly detected opens, closes, flips, or major size changes on tracked Hyperliquid wallets. "
-            "Pass refresh_now=true to force an immediate live check."
+            "Recommended: read with mark_seen=false, then call again with mark_seen_ids=[ids you read] to "
+            "acknowledge exactly those alerts. include_seen=true and/or lookback_hours (1-720, default 24) "
+            "re-read recent alerts including already-seen ones (never marks). Legacy mark_seen=true without "
+            "IDs claims all unseen alerts. Pass refresh_now=true to force an immediate live check."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "mark_seen": {"type": "boolean", "default": True},
                 "refresh_now": {"type": "boolean", "default": False},
+                "mark_seen_ids": {"type": "array", "items": {"type": "integer"}},
+                "include_seen": {"type": "boolean", "default": False},
+                "lookback_hours": {"type": "number", "minimum": 1, "maximum": 720},
+                "limit": {"type": "integer", "default": 30, "minimum": 1, "maximum": 200},
             },
         },
     },
@@ -145,7 +152,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "sync_journal",
         "description": (
             "Sync newly closed Hyperliquid perp trades from your configured wallet into the Perp Desk v1 trade journal "
-            "(net P&L after fees, funding separated) and return any newly closed trades needing source credit or tags."
+            "(net P&L after fees, funding separated) and return any newly closed trades needing source credit or tags. "
+            "Also returns last_journal_push (full trades covered by the most recent journal webhook, even if "
+            "already synced earlier) and unpushed_trades (added since that push)."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -308,9 +317,14 @@ class MCPHandler:
         if name == "log_signal":
             return s.db.insert_signal(args)
         if name == "get_wallet_alerts":
+            lb = args.get("lookback_hours")
             return s.get_wallet_alerts(
                 mark_seen=bool(args.get("mark_seen", True)),
                 refresh_now=bool(args.get("refresh_now", False)),
+                include_seen=bool(args.get("include_seen", False)),
+                lookback_hours=float(lb) if lb is not None else None,
+                mark_seen_ids=args.get("mark_seen_ids"),
+                limit=int(args.get("limit") or 30),
             )
         if name == "get_live_book":
             return s.get_live_book()
