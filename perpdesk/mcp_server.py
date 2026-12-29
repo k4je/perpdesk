@@ -18,8 +18,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "get_scan_config",
         "description": (
             "Fetch live Perp Desk configuration before scanning X: active X accounts grouped by category "
-            "(Market, Technical Setups, Macro Analysis), Token Tier List (favorites/neutral/short candidates), "
-            "tracked wallets, risk/liquidity rules, open risk summary, and halt/tilt status."
+            "(Market, Technical Setups, Macro Analysis) including signal_role ('full' | 'confirmation'), "
+            "Token Tier List (favorites/neutral/short candidates), tracked wallets, risk/liquidity rules, "
+            "open risk summary (with open_slots_remaining and available_risk_pct), halt/tilt status, "
+            "plus source_role_guidance and surfacing_guidance."
         ),
         "inputSchema": {
             "type": "object",
@@ -50,7 +52,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "Compute verified 1R position sizing (single entry OR 2-tranche scaled starter + add-lower entry), "
             "effective leverage vs Hyperliquid maxLeverage, L2 slippage & liquidity gate check, funding drag, "
             "portfolio exposure check, and tilt notices — and log the surfaced setup to Perp Desk. "
-            "Always pass tweet_url (or source_urls) for X-originated signals so the Surfaced Signals UI links directly to the tweet."
+            "For public X-originated signals, pass tweet_url (or source_urls). For feed_type='protected' accounts, "
+            "NEVER pass tweet_url/source_urls and keep thesis paraphrased."
         ),
         "inputSchema": {
             "type": "object",
@@ -74,15 +77,19 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "tweet_url": {
                     "type": "string",
-                    "description": "Direct X/Twitter URL of the originating post (e.g. https://x.com/handle/status/1234567890) so the user can review it from Perp Desk.",
+                    "description": "Direct X/Twitter URL for public posts (e.g. https://x.com/handle/status/1234567890). Omit for feed_type='protected' accounts (stripped server-side).",
                 },
                 "source_urls": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional list of direct X/Twitter post URLs when multiple posts contributed to the signal.",
+                    "description": "Optional list of direct X/Twitter URLs for public posts. Omit for feed_type='protected' accounts (stripped server-side).",
                 },
                 "category": {"type": "string", "enum": ["Market", "Technical Setups", "Macro Analysis"]},
-                "entry_style": {"type": "string", "enum": ["market", "scaled_tranches", "limit"]},
+                "entry_style": {"type": "string", "enum": ["market", "scaled_tranches", "limit", "zone_limit"]},
+                "confluence": {
+                    "type": "boolean",
+                    "description": "True when a second active X source or tracked wallet agrees (auto-inferred true when sources has >1 entry).",
+                },
                 "thesis": {"type": "string", "description": "1-2 line summary of the signal (paraphrase any protected account)"},
                 "ta_summary": {"type": "string", "description": "1-2 line AI TA rationale referencing chart levels & liquidity"},
                 "log_signal": {"type": "boolean", "default": True},
@@ -94,7 +101,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "log_signal",
         "description": (
             "Log a passed or surfaced signal note to Perp Desk without recalculating sizing. "
-            "Include tweet_url (or source_urls) for any X post so the user can click through from Surfaced Signals."
+            "Pass tweet_url (or source_urls) for public X posts; for feed_type='protected' accounts, "
+            "omit URLs and paraphrase thesis (URLs are also stripped server-side)."
         ),
         "inputSchema": {
             "type": "object",
@@ -104,14 +112,19 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "sources": {"type": "array", "items": {"type": "string"}},
                 "tweet_url": {
                     "type": "string",
-                    "description": "Direct X/Twitter URL of the originating post (e.g. https://x.com/handle/status/1234567890).",
+                    "description": "Direct X/Twitter URL for public posts (e.g. https://x.com/handle/status/1234567890). Omit for protected accounts.",
                 },
                 "source_urls": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional list of direct X/Twitter post URLs.",
+                    "description": "Optional list of direct X/Twitter URLs for public posts. Omit for protected accounts.",
                 },
                 "category": {"type": "string"},
+                "entry_style": {"type": "string", "enum": ["market", "scaled_tranches", "limit", "zone_limit"]},
+                "confluence": {
+                    "type": "boolean",
+                    "description": "True when a second active X source or tracked wallet agrees (auto-inferred true when sources has >1 entry).",
+                },
                 "status": {"type": "string", "enum": ["surfaced", "passed"], "default": "passed"},
                 "thesis": {"type": "string"},
                 "ta_summary": {"type": "string"},
@@ -152,9 +165,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "sync_journal",
         "description": (
             "Sync newly closed Hyperliquid perp trades from your configured wallet into the Perp Desk v1 trade journal "
-            "(net P&L after fees, funding separated) and return any newly closed trades needing source credit or tags. "
-            "Also returns last_journal_push (full trades covered by the most recent journal webhook, even if "
-            "already synced earlier) and unpushed_trades (added since that push)."
+            "(net P&L after fees, funding separated). Auto-suggests execution_tag on new trades and returns "
+            "newly_added, last_journal_push, unpushed_trades, needs_review_trades, execution_reviews (plan-vs-actual "
+            "ratios & deterministic tag suggestions), and auto_tagging_guidance so you can proactively call tag_trade."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -162,7 +175,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "tag_trade",
         "description": (
             "Update a closed trade in the journal with source credit (e.g. 'handle_a' or 'handle_a + handle_b', "
-            "'Self'), category, execution_tag, and why_takeaway."
+            "'Self'), category, execution_tag, and why_takeaway. Call proactively during journal sync/review using "
+            "sync_journal's execution_reviews, needs_review_trades, and chat context (no need to wait for the user)."
         ),
         "inputSchema": {
             "type": "object",

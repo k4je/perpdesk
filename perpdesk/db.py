@@ -19,9 +19,10 @@ from typing import Any
 _ETH_ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
 _DEX_NAME_RE = re.compile(r"^[a-z0-9_]{0,16}$")
 _VALID_SIGNAL_STATUSES = ("surfaced", "taken", "passed", "expired")
-_VALID_ENTRY_STYLES = ("market", "scaled_tranches", "limit")
+_VALID_ENTRY_STYLES = ("market", "scaled_tranches", "limit", "zone_limit")
 
 CATEGORIES = ("Market", "Technical Setups", "Macro Analysis")
+SIGNAL_ROLES = ("full", "confirmation")
 TOKEN_TIERS = ("favorite", "neutral", "short_candidate")
 EXECUTION_TAGS = (
     "",
@@ -233,6 +234,7 @@ class Database:
                         handle TEXT UNIQUE NOT NULL,
                         display_name TEXT NOT NULL,
                         category TEXT NOT NULL DEFAULT 'Technical Setups',
+                        signal_role TEXT NOT NULL DEFAULT 'full',
                         feed_type TEXT NOT NULL DEFAULT 'public',
                         feed_notes TEXT NOT NULL DEFAULT '',
                         specialties TEXT NOT NULL DEFAULT '',
@@ -318,6 +320,7 @@ class Database:
                         planned_risk_usd REAL,
                         planned_risk_pct REAL,
                         status TEXT NOT NULL DEFAULT 'surfaced',
+                        confluence INTEGER NOT NULL DEFAULT 0,
                         thesis TEXT NOT NULL DEFAULT '',
                         ta_summary TEXT NOT NULL DEFAULT '',
                         liquidity_json TEXT NOT NULL DEFAULT '{}',
@@ -360,6 +363,9 @@ class Database:
                 user_version = conn.execute("PRAGMA user_version").fetchone()[0]
                 if user_version < 1:
                     self._migrate_to_v1(conn)
+                    user_version = 1
+                if user_version < 2:
+                    self._migrate_to_v2(conn)
                 conn.commit()
             finally:
                 conn.close()
@@ -514,6 +520,17 @@ class Database:
         fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
         if fk_errors:
             raise RuntimeError(f"Foreign key check failed after v1 migration: {fk_errors}")
+
+    def _migrate_to_v2(self, conn: sqlite3.Connection) -> None:
+        """Apply idempotent v2 schema migration (x_accounts.signal_role, signals.confluence)."""
+        acc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(x_accounts)").fetchall()}
+        if "signal_role" not in acc_cols:
+            conn.execute("ALTER TABLE x_accounts ADD COLUMN signal_role TEXT NOT NULL DEFAULT 'full'")
+        sig_cols = {r["name"] for r in conn.execute("PRAGMA table_info(signals)").fetchall()}
+        if "confluence" not in sig_cols:
+            conn.execute("ALTER TABLE signals ADD COLUMN confluence INTEGER NOT NULL DEFAULT 0")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
 
     def _seed_defaults(self) -> None:
         now = utc_now_iso()
@@ -739,6 +756,24 @@ class Database:
             finally:
                 conn.close()
 
+    def protected_handles(self) -> set[str]:
+        """Lowercased handles and display names for accounts marked feed_type='protected'."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT handle, display_name FROM x_accounts WHERE feed_type = 'protected'"
+                ).fetchall()
+            finally:
+                conn.close()
+        out: set[str] = set()
+        for r in rows:
+            for key in ("handle", "display_name"):
+                val = str(r[key] or "").strip().lstrip("@").lower()
+                if val:
+                    out.add(val)
+        return out
+
     def upsert_x_account(self, data: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
         handle = str(data.get("handle") or "").strip().lstrip("@")
@@ -747,6 +782,12 @@ class Database:
         category = str(data.get("category") or "Technical Setups").strip()
         if category not in CATEGORIES:
             raise ValueError(f"category must be one of {CATEGORIES}")
+        raw_role = data.get("signal_role")
+        validated_role: str | None = None
+        if raw_role is not None and str(raw_role).strip() != "":
+            validated_role = str(raw_role).strip().lower()
+            if validated_role not in SIGNAL_ROLES:
+                raise ValueError(f"signal_role must be one of {SIGNAL_ROLES}")
         feed_type = str(data.get("feed_type") or "public").strip().lower()
         if feed_type not in ("public", "protected"):
             feed_type = "public"
@@ -765,15 +806,20 @@ class Database:
                     if existing is None:
                         raise KeyError(f"X account {acc_id} not found")
                     rank = int(data.get("rank") or existing["rank"])
+                    signal_role = (
+                        validated_role
+                        if validated_role is not None
+                        else (str(existing["signal_role"] or "full").strip().lower() or "full")
+                    )
                     conn.execute(
                         """
                         UPDATE x_accounts
-                        SET rank=?, handle=?, display_name=?, category=?, feed_type=?,
+                        SET rank=?, handle=?, display_name=?, category=?, signal_role=?, feed_type=?,
                             feed_notes=?, specialties=?, notes=?, active=?, updated_at=?
                         WHERE id=?
                         """,
                         (
-                            rank, handle, display_name, category, feed_type,
+                            rank, handle, display_name, category, signal_role, feed_type,
                             feed_notes, specialties, notes, active, now, int(acc_id),
                         ),
                     )
@@ -782,14 +828,18 @@ class Database:
 
                 max_rank = conn.execute("SELECT COALESCE(MAX(rank), 0) FROM x_accounts").fetchone()[0]
                 rank = int(data.get("rank") or (max_rank + 1))
+                signal_role = validated_role if validated_role is not None else "full"
                 cur = conn.execute(
                     """
                     INSERT INTO x_accounts(
-                        rank, handle, display_name, category, feed_type,
+                        rank, handle, display_name, category, signal_role, feed_type,
                         feed_notes, specialties, notes, active, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (rank, handle, display_name, category, feed_type, feed_notes, specialties, notes, active, now),
+                    (
+                        rank, handle, display_name, category, signal_role, feed_type,
+                        feed_notes, specialties, notes, active, now,
+                    ),
                 )
                 conn.commit()
                 return dict(conn.execute("SELECT * FROM x_accounts WHERE id=?", (cur.lastrowid,)).fetchone())
@@ -1243,6 +1293,14 @@ class Database:
 
         now = utc_now_iso()
         source_urls = normalize_source_urls(sig)
+        prot = self.protected_handles()
+        if any(s.strip().lstrip("@").lower() in prot for s in sources):
+            source_urls = []
+        confluence = (
+            (1 if bool(sig["confluence"]) else 0)
+            if ("confluence" in sig and sig["confluence"] is not None)
+            else (1 if len(sources) > 1 else 0)
+        )
         with self._lock:
             conn = self._connect()
             try:
@@ -1252,8 +1310,8 @@ class Database:
                         created_at, coin, dex, side, sources_json, source_urls_json, category,
                         entry_style, entry_px, add_px, stop_px, tp1_px, tp2_px,
                         recommended_size, planned_risk_usd, planned_risk_pct,
-                        status, thesis, ta_summary, liquidity_json, warnings_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        status, confluence, thesis, ta_summary, liquidity_json, warnings_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         now,
@@ -1273,6 +1331,7 @@ class Database:
                         num_fields["planned_risk_usd"],
                         num_fields["planned_risk_pct"],
                         status,
+                        confluence,
                         str(sig.get("thesis") or ""),
                         str(sig.get("ta_summary") or ""),
                         json.dumps(liquidity),
@@ -1281,6 +1340,15 @@ class Database:
                 )
                 conn.commit()
                 return self._hydrate_signal(conn.execute("SELECT * FROM signals WHERE id=?", (cur.lastrowid,)).fetchone())
+            finally:
+                conn.close()
+
+    def get_signal(self, signal_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM signals WHERE id=?", (int(signal_id),)).fetchone()
+                return self._hydrate_signal(row) if row else None
             finally:
                 conn.close()
 
@@ -1303,22 +1371,35 @@ class Database:
             if status not in _VALID_SIGNAL_STATUSES:
                 raise ValueError(f"status must be one of {_VALID_SIGNAL_STATUSES}")
             updates["status"] = status
+        if "confluence" in patch and patch["confluence"] is not None:
+            updates["confluence"] = 1 if bool(patch["confluence"]) else 0
         if any(k in patch for k in ("tweet_url", "source_url", "tweet_urls", "source_urls")):
             updates["source_urls_json"] = json.dumps(normalize_source_urls(patch))
         with self._lock:
             conn = self._connect()
             try:
+                existing = conn.execute("SELECT * FROM signals WHERE id=?", (int(signal_id),)).fetchone()
+                if existing is None:
+                    raise KeyError(f"Signal {signal_id} not found")
                 if not updates:
-                    row = conn.execute("SELECT * FROM signals WHERE id=?", (int(signal_id),)).fetchone()
-                    if row is None:
-                        raise KeyError(f"Signal {signal_id} not found")
-                    return self._hydrate_signal(row)
+                    return self._hydrate_signal(existing)
+                if "source_urls_json" in updates:
+                    existing_sources = json.loads(existing["sources_json"] or "[]")
+                    prot_rows = conn.execute(
+                        "SELECT handle, display_name FROM x_accounts WHERE feed_type = 'protected'"
+                    ).fetchall()
+                    prot: set[str] = set()
+                    for r in prot_rows:
+                        for key in ("handle", "display_name"):
+                            val = str(r[key] or "").strip().lstrip("@").lower()
+                            if val:
+                                prot.add(val)
+                    if any(str(s).strip().lstrip("@").lower() in prot for s in existing_sources):
+                        updates["source_urls_json"] = "[]"
                 sets = ", ".join(f"{k}=?" for k in updates)
                 vals = list(updates.values()) + [int(signal_id)]
-                cur = conn.execute(f"UPDATE signals SET {sets} WHERE id=?", vals)
+                conn.execute(f"UPDATE signals SET {sets} WHERE id=?", vals)
                 conn.commit()
-                if cur.rowcount == 0:
-                    raise KeyError(f"Signal {signal_id} not found")
                 return self._hydrate_signal(conn.execute("SELECT * FROM signals WHERE id=?", (int(signal_id),)).fetchone())
             finally:
                 conn.close()
@@ -1329,6 +1410,7 @@ class Database:
         d["sources"] = json.loads(d.pop("sources_json", "[]") or "[]")
         d["source_urls"] = json.loads(d.pop("source_urls_json", "[]") or "[]")
         d["tweet_url"] = d["source_urls"][0] if d["source_urls"] else ""
+        d["confluence"] = bool(d.get("confluence", 0))
         d["liquidity"] = json.loads(d.pop("liquidity_json", "{}") or "{}")
         d["warnings"] = json.loads(d.pop("warnings_json", "[]") or "[]")
         return d

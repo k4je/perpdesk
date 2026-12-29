@@ -1128,7 +1128,7 @@ class PerpDeskTests(unittest.TestCase):
         mig = Database(legacy_path)
         c = sqlite3.connect(str(legacy_path))
         try:
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 2)
             self.assertEqual(c.execute("PRAGMA foreign_key_check").fetchall(), [])
             # Orphaned wallet_id and signal_id were nulled out
             self.assertEqual(c.execute("SELECT wallet_id FROM wallet_events WHERE ts_ms=2000").fetchone()[0], None)
@@ -1262,6 +1262,372 @@ class PerpDeskTests(unittest.TestCase):
         tr = res["newly_added"][0]
         self.assertEqual(tr["signal_id"], sig_good["id"])
         self.assertEqual(tr["credit"], "good_src")
+
+    def test_v2_migration_signal_role_zone_limit_and_protected_url_strip(self) -> None:
+        # 1. Simulate a v1 DB missing x_accounts.signal_role and signals.confluence
+        v1_path = Path(self.td.name) / "v1_legacy.db"
+        c = sqlite3.connect(str(v1_path))
+        try:
+            c.executescript(
+                """
+                CREATE TABLE x_accounts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rank INTEGER NOT NULL,
+                    handle TEXT UNIQUE NOT NULL,
+                    display_name TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'Technical Setups',
+                    feed_type TEXT NOT NULL DEFAULT 'public',
+                    feed_notes TEXT NOT NULL DEFAULT '',
+                    specialties TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE signals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    coin TEXT NOT NULL,
+                    dex TEXT NOT NULL DEFAULT '',
+                    side TEXT NOT NULL,
+                    sources_json TEXT NOT NULL,
+                    source_urls_json TEXT NOT NULL DEFAULT '[]',
+                    category TEXT NOT NULL DEFAULT '',
+                    entry_style TEXT NOT NULL DEFAULT 'market',
+                    entry_px REAL,
+                    add_px REAL,
+                    stop_px REAL,
+                    tp1_px REAL,
+                    tp2_px REAL,
+                    recommended_size REAL,
+                    planned_risk_usd REAL,
+                    planned_risk_pct REAL,
+                    status TEXT NOT NULL DEFAULT 'surfaced',
+                    thesis TEXT NOT NULL DEFAULT '',
+                    ta_summary TEXT NOT NULL DEFAULT '',
+                    liquidity_json TEXT NOT NULL DEFAULT '{}',
+                    warnings_json TEXT NOT NULL DEFAULT '[]'
+                );
+                INSERT INTO x_accounts(rank, handle, display_name, category, feed_type, active, updated_at)
+                VALUES (1, 'example_protected', 'ProtTrader', 'Technical Setups', 'protected', 1, '2026-12-20T00:00:00Z');
+                INSERT INTO signals(created_at, coin, side, sources_json, status)
+                VALUES ('2026-12-20T00:00:00Z', 'BTC', 'long', '["example_protected"]', 'surfaced');
+                PRAGMA user_version = 1;
+                """
+            )
+            c.commit()
+        finally:
+            c.close()
+
+        migrated = Database(v1_path)
+        c2 = sqlite3.connect(str(v1_path))
+        try:
+            ver = c2.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            c2.close()
+        self.assertEqual(ver, 2)
+        accs = migrated.list_x_accounts()
+        self.assertEqual(accs[0]["signal_role"], "full")
+        sigs = migrated.list_signals()
+        self.assertFalse(sigs[0]["confluence"])
+
+        # 2. signal_role CRUD, partial update preservation, and invalid role rejection
+        prot_acc = self.db.upsert_x_account(
+            {
+                "handle": "example_protected",
+                "display_name": "ProtTrader",
+                "category": "Technical Setups",
+                "feed_type": "protected",
+                "signal_role": "confirmation",
+            }
+        )
+        self.assertEqual(prot_acc["signal_role"], "confirmation")
+        # Updating notes without signal_role preserves 'confirmation'
+        prot_acc2 = self.db.upsert_x_account(
+            {
+                "id": prot_acc["id"],
+                "handle": "example_protected",
+                "display_name": "ProtTrader",
+                "category": "Technical Setups",
+                "feed_type": "protected",
+                "notes": "updated note",
+            }
+        )
+        self.assertEqual(prot_acc2["signal_role"], "confirmation")
+        with self.assertRaises(ValueError):
+            self.db.upsert_x_account({"handle": "bad_role", "signal_role": "invalid"})
+        # Switch back to full
+        prot_acc3 = self.db.upsert_x_account({**prot_acc2, "signal_role": "full"})
+        self.assertEqual(prot_acc3["signal_role"], "full")
+
+        # 3. get_scan_config exposes signal_role, open_slots_remaining, available_risk_pct & guidance
+        cfg = self.service.get_scan_config(include_live_book=True)
+        tech_accs = cfg["accounts_by_category"]["Technical Setups"]
+        found = [a for a in tech_accs if a["handle"] == "example_protected"]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["signal_role"], "full")
+        self.assertEqual(cfg["live_book_summary"]["open_slots_remaining"], 4)
+        self.assertGreater(cfg["live_book_summary"]["available_risk_pct"], 0)
+        self.assertIn("source_role_guidance", cfg)
+        self.assertIn("surfacing_guidance", cfg)
+        self.assertIn("zone_limit", cfg["category_guidance"]["Technical Setups"])
+        self.assertIn("protected", cfg["signal_logging_guidance"].lower())
+
+        # 4. zone_limit, confluence auto/override, and protected-account URL stripping
+        s_prot = self.db.insert_signal(
+            {
+                "coin": "BTC",
+                "side": "short",
+                "sources": ["example_protected"],
+                "tweet_url": "https://x.com/example_protected/status/123456",
+                "source_urls": ["https://x.com/example_protected/status/123456"],
+                "entry_style": "zone_limit",
+                "category": "Technical Setups",
+                "thesis": "Paraphrased zone setup",
+            }
+        )
+        self.assertEqual(s_prot["entry_style"], "zone_limit")
+        self.assertFalse(s_prot["confluence"])
+        self.assertEqual(s_prot["source_urls"], [])
+        self.assertEqual(s_prot["tweet_url"], "")
+
+        # Attempting to patch a URL onto a protected signal also strips it
+        s_prot_upd = self.db.update_signal(
+            s_prot["id"],
+            {"tweet_url": "https://x.com/example_protected/status/999", "confluence": True},
+        )
+        self.assertEqual(s_prot_upd["source_urls"], [])
+        self.assertTrue(s_prot_upd["confluence"])
+
+        # Public multi-source auto-infers confluence and keeps URL
+        s_pub = self.db.insert_signal(
+            {
+                "coin": "ZEC",
+                "side": "long",
+                "sources": ["example_momentum", "example_chartist"],
+                "tweet_url": "https://x.com/example_momentum/status/777",
+                "entry_style": "zone_limit",
+            }
+        )
+        self.assertTrue(s_pub["confluence"])
+        self.assertEqual(s_pub["source_urls"], ["https://x.com/example_momentum/status/777"])
+
+        # calculate_trade_ticket also strips protected URLs and passes confluence + zone_limit
+        ticket = self.service.calculate_trade_ticket(
+            {
+                "coin": "BTC",
+                "side": "short",
+                "entry_px": 51000.0,
+                "stop_px": 52000.0,
+                "tp1_px": 49500.0,
+                "sources": ["example_protected"],
+                "tweet_url": "https://x.com/example_protected/status/555",
+                "entry_style": "zone_limit",
+                "category": "Technical Setups",
+                "confluence": True,
+                "thesis": "Paraphrased zone fade",
+            }
+        )
+        self.assertEqual(ticket["source_urls"], [])
+        self.assertEqual(ticket["tweet_url"], "")
+        self.assertEqual(ticket["entry_style"], "zone_limit")
+        self.assertTrue(ticket["confluence"])
+        logged = self.db.get_signal(ticket["signal_id"])
+        self.assertEqual(logged["source_urls"], [])
+        self.assertTrue(logged["confluence"])
+
+    def test_scoreboard_solo_vs_confluence(self) -> None:
+        self.db.upsert_x_account(
+            {"handle": "example_protected", "display_name": "ProtTrader", "feed_type": "protected"}
+        )
+        base_ms = int(time.time() * 1000) - 86_400_000
+        self.db.upsert_trade(
+            {
+                "trade_key": "t_solo",
+                "coin": "BTC",
+                "direction": "Short",
+                "start_ts_ms": base_ms,
+                "end_ts_ms": base_ms + 3600_000,
+                "start_et": "2026-12-28 08:00",
+                "end_et": "2026-12-28 09:00",
+                "entry_avg": 51000.0,
+                "exit_avg": 50000.0,
+                "max_size": 0.1,
+                "hold_hours": 1.0,
+                "net_ex_funding": 100.0,
+                "funding": 2.0,
+                "net_incl_funding": 102.0,
+                "credit": "example_protected",
+            }
+        )
+        self.db.upsert_trade(
+            {
+                "trade_key": "t_conf",
+                "coin": "ZEC",
+                "direction": "Long",
+                "start_ts_ms": base_ms + 7200_000,
+                "end_ts_ms": base_ms + 10800_000,
+                "start_et": "2026-12-28 10:00",
+                "end_et": "2026-12-28 11:00",
+                "entry_avg": 650.0,
+                "exit_avg": 640.0,
+                "max_size": 1.0,
+                "hold_hours": 1.0,
+                "net_ex_funding": -10.0,
+                "funding": -1.0,
+                "net_incl_funding": -11.0,
+                "credit": "example_protected + example_momentum",
+            }
+        )
+        sb = self.service.get_scoreboard()
+        by_handle = {a["handle"]: a for a in sb["accounts"]}
+        prot = by_handle["example_protected"]
+        self.assertEqual(prot["signal_role"], "full")
+        self.assertEqual(prot["solo_trades"], 1)
+        self.assertEqual(prot["solo_win_rate"], 100.0)
+        self.assertEqual(prot["solo_pnl"], 102.0)
+        self.assertEqual(prot["confluence_trades"], 1)
+        self.assertEqual(prot["confluence_win_rate"], 0.0)
+        self.assertEqual(prot["confluence_pnl"], -11.0)
+        mom = by_handle["example_momentum"]
+        self.assertEqual(mom["solo_trades"], 0)
+        self.assertEqual(mom["confluence_trades"], 1)
+        self.assertEqual(mom["confluence_pnl"], -11.0)
+
+    def test_sync_journal_auto_execution_tagging_and_mcp_schemas(self) -> None:
+        now_dt = datetime.now(timezone.utc)
+        now_ms = int(now_dt.timestamp() * 1000)
+        sig_iso = (now_dt - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _insert_sig_at(iso_ts: str, **kw: Any) -> dict[str, Any]:
+            s = self.db.insert_signal(kw)
+            c = sqlite3.connect(str(self.db_path))
+            try:
+                c.execute("UPDATE signals SET created_at=? WHERE id=?", (iso_ts, s["id"]))
+                c.commit()
+            finally:
+                c.close()
+            return self.db.get_signal(s["id"])
+
+        # Signals for: Scaled Plan (BTC long), Early Exit (ETH long), Oversized (SOL long), Followed Plan (HYPE long)
+        _insert_sig_at(
+            sig_iso,
+            coin="BTC",
+            side="long",
+            sources=["example_momentum"],
+            entry_style="scaled_tranches",
+            entry_px=50000.0,
+            add_px=49500.0,
+            stop_px=49000.0,
+            tp1_px=51000.0,
+            recommended_size=0.2,
+            planned_risk_usd=100.0,
+        )
+        _insert_sig_at(
+            sig_iso,
+            coin="ETH",
+            side="long",
+            sources=["example_chartist"],
+            entry_style="limit",
+            entry_px=3000.0,
+            stop_px=2900.0,
+            tp1_px=3200.0,
+            recommended_size=1.0,
+            planned_risk_usd=100.0,
+        )
+        _insert_sig_at(
+            sig_iso,
+            coin="SOL",
+            side="long",
+            sources=["example_momentum"],
+            entry_style="market",
+            entry_px=150.0,
+            stop_px=140.0,
+            tp1_px=170.0,
+            recommended_size=1.0,
+            planned_risk_usd=10.0,
+        )
+        _insert_sig_at(
+            sig_iso,
+            coin="HYPE",
+            side="long",
+            sources=["example_chartist"],
+            entry_style="zone_limit",
+            entry_px=20.0,
+            stop_px=18.0,
+            tp1_px=24.0,
+            recommended_size=5.0,
+            planned_risk_usd=10.0,
+        )
+
+        # Deterministic fill sequences starting 25h ago
+        t0 = now_ms - 25 * 3600_000
+
+        class AutoTagHL(FakeHyperliquidClient):
+            def get_user_fills_by_time(self, address: str, start_time_ms: int, end_time_ms: int | None = None):
+                return [
+                    # 1. BTC: 2 entry fills matching scaled_tranches plan -> Scaled Plan
+                    {"coin": "BTC", "side": "B", "sz": "0.1", "px": "50000", "fee": "0.1", "closedPnl": "0", "time": t0, "tid": 1},
+                    {"coin": "BTC", "side": "B", "sz": "0.1", "px": "49500", "fee": "0.1", "closedPnl": "0", "time": t0 + 60_000, "tid": 2},
+                    {"coin": "BTC", "side": "A", "sz": "0.2", "px": "51000", "fee": "0.1", "closedPnl": "250.0", "time": t0 + 3600_000, "tid": 3},
+                    # 2. ETH: exits at 3050 (25% of TP1 move 3000->3200) -> Early Exit
+                    {"coin": "ETH", "side": "B", "sz": "1.0", "px": "3000", "fee": "0.1", "closedPnl": "0", "time": t0 + 1000, "tid": 4},
+                    {"coin": "ETH", "side": "A", "sz": "1.0", "px": "3050", "fee": "0.1", "closedPnl": "50.0", "time": t0 + 3600_000, "tid": 5},
+                    # 3. SOL: size 2.0 vs recommended 1.0 -> Oversized
+                    {"coin": "SOL", "side": "B", "sz": "2.0", "px": "150", "fee": "0.1", "closedPnl": "0", "time": t0 + 2000, "tid": 6},
+                    {"coin": "SOL", "side": "A", "sz": "2.0", "px": "160", "fee": "0.1", "closedPnl": "20.0", "time": t0 + 3600_000, "tid": 7},
+                    # 4. HYPE: follows plan cleanly -> Followed Plan
+                    {"coin": "HYPE", "side": "B", "sz": "5.0", "px": "20", "fee": "0.1", "closedPnl": "0", "time": t0 + 3000, "tid": 8},
+                    {"coin": "HYPE", "side": "A", "sz": "5.0", "px": "24", "fee": "0.1", "closedPnl": "20.0", "time": t0 + 3600_000, "tid": 9},
+                    # 5. ZEC: averaged into loss with no scaled plan -> Added Unplanned
+                    {"coin": "ZEC", "side": "B", "sz": "1.0", "px": "680", "fee": "0.1", "closedPnl": "0", "time": t0 + 4000, "tid": 10},
+                    {"coin": "ZEC", "side": "B", "sz": "1.0", "px": "670", "fee": "0.1", "closedPnl": "0", "time": t0 + 5000, "tid": 11},
+                    {"coin": "ZEC", "side": "A", "sz": "2.0", "px": "660", "fee": "0.1", "closedPnl": "-30.0", "time": t0 + 1800_000, "tid": 12},
+                    # 6. ZEC: re-entered 1h after loss -> Chased Loss
+                    {"coin": "ZEC", "side": "B", "sz": "1.0", "px": "662", "fee": "0.1", "closedPnl": "0", "time": t0 + 5400_000, "tid": 13},
+                    {"coin": "ZEC", "side": "A", "sz": "1.0", "px": "665", "fee": "0.1", "closedPnl": "3.0", "time": t0 + 7200_000, "tid": 14},
+                ]
+
+            def get_user_funding(self, address: str, start_time_ms: int):
+                return []
+
+        self.db.update_rules({"journal_start_ts_ms": 1})
+        svc = PerpDeskService(self.db, AutoTagHL(), self.settings)
+        res = svc.sync_journal()
+        self.assertEqual(res["newly_added_count"], 6)
+        tags_by_key = {(t["coin"], round(t["net_ex_funding"])): t["execution_tag"] for t in res["newly_added"]}
+        self.assertEqual(tags_by_key[("BTC", 250)], "Scaled Plan")
+        self.assertEqual(tags_by_key[("ETH", 50)], "Early Exit")
+        self.assertEqual(tags_by_key[("SOL", 20)], "Oversized")
+        self.assertEqual(tags_by_key[("HYPE", 20)], "Followed Plan")
+        self.assertEqual(tags_by_key[("ZEC", -30)], "Added Unplanned")
+        self.assertEqual(tags_by_key[("ZEC", 3)], "Chased Loss")
+
+        # execution_reviews, needs_review_trades (no why_takeaway yet), and auto_tagging_guidance populated
+        self.assertIn("auto_tagging_guidance", res)
+        self.assertEqual(len(res["needs_review_trades"]), 6)
+        for t in res["newly_added"]:
+            self.assertIn(str(t["id"]), res["execution_reviews"])
+
+        # Manual override is NOT overwritten by subsequent sync_journal()
+        hype_trade = next(t for t in res["newly_added"] if t["coin"] == "HYPE")
+        svc.tag_trade(hype_trade["id"], {"execution_tag": "Early Exit", "why_takeaway": "Manual review note"})
+        res2 = svc.sync_journal()
+        self.assertEqual(res2["newly_added_count"], 0)
+        self.assertEqual(self.db.get_trade(hype_trade["id"])["execution_tag"], "Early Exit")
+
+        # MCP tools/list exposes zone_limit and confluence
+        from perpdesk.mcp_server import MCPHandler
+
+        handler = MCPHandler(svc)
+        status, body = handler.handle_payload({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        self.assertEqual(status, 200)
+        tools = {t["name"]: t for t in body["result"]["tools"]}
+        self.assertIn("zone_limit", tools["calculate_trade_ticket"]["inputSchema"]["properties"]["entry_style"]["enum"])
+        self.assertIn("confluence", tools["calculate_trade_ticket"]["inputSchema"]["properties"])
+        self.assertIn("zone_limit", tools["log_signal"]["inputSchema"]["properties"]["entry_style"]["enum"])
+        self.assertIn("confluence", tools["log_signal"]["inputSchema"]["properties"])
+        self.assertIn("signal_role", tools["get_scan_config"]["description"])
+        self.assertIn("execution_reviews", tools["sync_journal"]["description"])
 
 
 if __name__ == "__main__":

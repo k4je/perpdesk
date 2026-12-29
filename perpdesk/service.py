@@ -396,6 +396,7 @@ class PerpDeskService:
                     "rank": a["rank"],
                     "handle": a["handle"],
                     "display_name": a["display_name"],
+                    "signal_role": a.get("signal_role") or "full",
                     "feed_type": a["feed_type"],
                     "feed_notes": a["feed_notes"],
                     "specialties": a["specialties"],
@@ -463,7 +464,13 @@ class PerpDeskService:
                 {
                     "whole_account_usd": live_book["whole_account_usd"],
                     "open_positions_count": live_book["open_positions_count"],
+                    "open_slots_remaining": max(
+                        0, int(rules["max_open_positions"]) - int(live_book["open_positions_count"])
+                    ),
                     "total_open_risk_pct": live_book["total_open_risk_pct"],
+                    "available_risk_pct": round(
+                        max(0.0, float(rules["max_open_risk_pct"]) - float(live_book["total_open_risk_pct"])), 2
+                    ),
                     "open_coins": [f"{p['coin']} ({p['side']})" for p in live_book["open_positions"]],
                 }
                 if live_book
@@ -476,18 +483,35 @@ class PerpDeskService:
                     "offer optional starter + add-lower scaled tranches that stay inside total 1R risk."
                 ),
                 "Technical Setups": (
-                    "Key-level, chart, and dip-bid traders. Anchor limit entries to real 4H/1H structure "
-                    "and L2 order book walls; include Cancel-if invalidation and 48h expiry."
+                    "Key-level, chart-zone, and dip-bid traders. For zone/path setups (not exact entries), use "
+                    "entry_style='zone_limit': place resting limit entry near the zone edge cross-checked against "
+                    "4H/1H swing levels and L2 walls; put stop beyond the zone with 1H ATR room; anchor targets "
+                    "to the stated path levels plus real 4H S/R; include Cancel-if invalidation and 48h expiry. "
+                    "Countertrend fades into clear invalidation zones are allowed — add a trend-risk warning line "
+                    "instead of auto-passing."
                 ),
                 "Macro Analysis": (
                     "Themes, catalysts, and sentiment. Use for bias/confluence, or surface a standalone "
                     "trade only when tied to a concrete catalyst + clean chart & liquidity structure."
                 ),
             },
+            "source_role_guidance": (
+                "Each account carries signal_role ('full' | 'confirmation'). 'full' accounts should be evaluated "
+                "on their own TA, liquidity, and risk merits and can produce standalone tickets (set confluence=true "
+                "and consider lifting conviction/sizing when another active source or tracked wallet agrees). "
+                "'confirmation' accounts only add confluence to another signal and do not trigger standalone tickets."
+            ),
+            "surfacing_guidance": (
+                "Use live_book_summary (open_positions_count, open_slots_remaining, total_open_risk_pct, "
+                "available_risk_pct) in pass/send decisions. When open positions and open risk are low, lean toward "
+                "surfacing a clean standalone setup rather than passing."
+            ),
             "signal_logging_guidance": (
-                "Whenever calling calculate_trade_ticket or log_signal for an X-originated idea, always pass "
-                "tweet_url (the direct https://x.com/<handle>/status/<id> link) or source_urls so the user can "
-                "click straight to the tweet from the Perp Desk Surfaced Signals page."
+                "For public X-originated ideas, pass tweet_url (the direct https://x.com/<handle>/status/<id> link) "
+                "or source_urls when calling calculate_trade_ticket or log_signal. For feed_type='protected' accounts, "
+                "NEVER pass tweet_url or source_urls, paraphrase thesis with zero direct quotes, and credit by handle "
+                "only (Perp Desk also strips URLs server-side for protected sources). Pass confluence=true when a "
+                "second X source or tracked wallet agrees."
             ),
         }
 
@@ -660,6 +684,11 @@ class PerpDeskService:
         if isinstance(sources, str):
             sources = [s.strip() for s in sources.split("+") if s.strip()]
         source_urls = normalize_source_urls(params)
+        prot = self.db.protected_handles()
+        if any(str(s).strip().lstrip("@").lower() in prot for s in sources):
+            source_urls = []
+        raw_confluence = params.get("confluence")
+        confluence_val: bool | None = bool(raw_confluence) if raw_confluence is not None else None
         category = str(params.get("category") or "Market").strip()
         entry_style = str(params.get("entry_style") or ("scaled_tranches" if add_px else "market")).strip()
         thesis = str(params.get("thesis") or "").strip()
@@ -781,6 +810,7 @@ class PerpDeskService:
                     "planned_risk_usd": sizing["planned_risk_usd"],
                     "planned_risk_pct": sizing["planned_risk_pct"],
                     "status": "surfaced",
+                    "confluence": confluence_val,
                     "thesis": thesis,
                     "ta_summary": ta_summary,
                     "liquidity": {
@@ -802,6 +832,11 @@ class PerpDeskService:
             "sources": sources,
             "source_urls": source_urls,
             "tweet_url": source_urls[0] if source_urls else "",
+            "confluence": (
+                bool(signal_row["confluence"])
+                if signal_row
+                else (confluence_val if confluence_val is not None else len(sources) > 1)
+            ),
             "category": category,
             "entry_style": entry_style,
             "account_value_usd": account_usd,
@@ -1118,6 +1153,153 @@ class PerpDeskService:
             "unpushed_trades": self.db.list_trades_after_id(cursor, limit=100),
         }
 
+    # --- Automated Execution Review & Tagging ---
+
+    @staticmethod
+    def _assess_trade_execution(
+        trade: dict[str, Any],
+        matched_signal: dict[str, Any] | None,
+        prior_trades: list[dict[str, Any]],
+        rules: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Deterministically evaluate a closed trade against its matched plan and rules."""
+        cooldown_h = float(rules.get("same_coin_cooldown_hours", 12))
+        trade_start_ms = int(trade["start_ts_ms"])
+        coin_upper = str(trade["coin"]).upper()
+        net_ex = float(trade["net_ex_funding"])
+
+        recent_same_coin_loss_hours: float | None = None
+        for prev in sorted(prior_trades, key=lambda x: int(x["end_ts_ms"]), reverse=True):
+            prev_end_ms = int(prev["end_ts_ms"])
+            if prev_end_ms > trade_start_ms:
+                continue
+            if str(prev["coin"]).upper() != coin_upper:
+                continue
+            if float(prev["net_ex_funding"]) < 0:
+                gap_h = (trade_start_ms - prev_end_ms) / 3_600_000.0
+                if gap_h <= cooldown_h:
+                    recent_same_coin_loss_hours = round(gap_h, 2)
+                break
+
+        planned_scaled = bool(
+            matched_signal
+            and (
+                matched_signal.get("entry_style") == "scaled_tranches"
+                or matched_signal.get("add_px") is not None
+            )
+        )
+
+        size_vs_plan_ratio: float | None = None
+        if matched_signal and matched_signal.get("recommended_size"):
+            rec_sz = float(matched_signal["recommended_size"])
+            if rec_sz > 0:
+                size_vs_plan_ratio = round(float(trade["max_size"]) / rec_sz, 2)
+
+        loss_vs_planned_risk_ratio: float | None = None
+        if net_ex < 0 and matched_signal and matched_signal.get("planned_risk_usd"):
+            planned_risk = float(matched_signal["planned_risk_usd"])
+            if planned_risk > 0:
+                loss_vs_planned_risk_ratio = round(abs(net_ex) / planned_risk, 2)
+
+        exit_vs_tp1_progress: float | None = None
+        if (
+            net_ex > 0
+            and matched_signal
+            and matched_signal.get("entry_px") is not None
+            and matched_signal.get("tp1_px") is not None
+        ):
+            sig_entry = float(matched_signal["entry_px"])
+            sig_tp1 = float(matched_signal["tp1_px"])
+            tr_entry = float(trade["entry_avg"])
+            tr_exit = float(trade["exit_avg"])
+            direction = str(trade["direction"]).lower()
+            if direction == "long" and sig_tp1 > sig_entry:
+                exit_vs_tp1_progress = round((tr_exit - tr_entry) / (sig_tp1 - sig_entry), 2)
+            elif direction == "short" and sig_entry > sig_tp1:
+                exit_vs_tp1_progress = round((tr_entry - tr_exit) / (sig_entry - sig_tp1), 2)
+
+        entry_fills_count = int(trade.get("entry_fills_count") or 1)
+        averaged_into_loss = bool(trade.get("averaged_into_loss"))
+
+        reasons: list[str] = []
+        suggested = ""
+
+        def _pick(tag: str, reason: str) -> None:
+            nonlocal suggested
+            reasons.append(reason)
+            if not suggested:
+                suggested = tag
+
+        if recent_same_coin_loss_hours is not None:
+            _pick(
+                "Chased Loss",
+                f"Re-entered {trade['coin']} {recent_same_coin_loss_hours}h after a prior loss (cooldown {cooldown_h}h).",
+            )
+        if averaged_into_loss and not planned_scaled:
+            _pick(
+                "Added Unplanned",
+                "Multiple entry fills averaged into a losing trade without a planned scaled-tranche setup.",
+            )
+        if size_vs_plan_ratio is not None and size_vs_plan_ratio > 1.25:
+            _pick(
+                "Oversized",
+                f"Max size was {size_vs_plan_ratio}x the planned recommended_size.",
+            )
+        if planned_scaled and entry_fills_count >= 2:
+            _pick(
+                "Scaled Plan",
+                f"Executed {entry_fills_count} entry fills on a planned scaled-tranche signal.",
+            )
+        if exit_vs_tp1_progress is not None and exit_vs_tp1_progress < 0.5:
+            _pick(
+                "Early Exit",
+                f"Winning exit captured {int(round(exit_vs_tp1_progress * 100))}% of the move to TP1.",
+            )
+        if loss_vs_planned_risk_ratio is not None and loss_vs_planned_risk_ratio > 1.5:
+            _pick(
+                "Oversized",
+                f"Realized loss was {loss_vs_planned_risk_ratio}x the planned_risk_usd.",
+            )
+        if matched_signal is not None:
+            _pick(
+                "Followed Plan",
+                f"Matched surfaced signal #{matched_signal['id']} with no rule violations detected.",
+            )
+
+        sig_summary = (
+            {
+                "id": matched_signal["id"],
+                "entry_style": matched_signal.get("entry_style"),
+                "entry_px": matched_signal.get("entry_px"),
+                "add_px": matched_signal.get("add_px"),
+                "stop_px": matched_signal.get("stop_px"),
+                "tp1_px": matched_signal.get("tp1_px"),
+                "tp2_px": matched_signal.get("tp2_px"),
+                "recommended_size": matched_signal.get("recommended_size"),
+                "planned_risk_usd": matched_signal.get("planned_risk_usd"),
+                "sources": matched_signal.get("sources") or [],
+            }
+            if matched_signal
+            else None
+        )
+
+        return {
+            "trade_id": trade.get("id"),
+            "current_execution_tag": str(trade.get("execution_tag") or ""),
+            "suggested_execution_tag": suggested,
+            "review_reasons": reasons,
+            "plan_vs_actual": {
+                "size_vs_plan_ratio": size_vs_plan_ratio,
+                "loss_vs_planned_risk_ratio": loss_vs_planned_risk_ratio,
+                "exit_vs_tp1_progress": exit_vs_tp1_progress,
+                "entry_fills_count": entry_fills_count,
+                "averaged_into_loss": averaged_into_loss,
+                "planned_scaled": planned_scaled,
+                "recent_same_coin_loss_hours": recent_same_coin_loss_hours,
+            },
+            "matched_signal": sig_summary,
+        }
+
     # --- Journal Auto-Sync & Scoreboard ---
 
     def sync_journal(self) -> dict[str, Any]:
@@ -1141,13 +1323,17 @@ class PerpDeskService:
 
         # Match any recent surfaced/taken signal on same coin/direction within 72h prior to trade entry
         recent_signals = self.db.list_signals(limit=80)
+        existing_trades = self.db.list_trades(limit=None)
+        prior_trades: list[dict[str, Any]] = list(existing_trades)
+        seen_keys = {str(t["trade_key"]) for t in existing_trades}
         newly_added: list[dict[str, Any]] = []
         max_match_window_ms = 72 * 3600 * 1000
 
-        for tr in rolled:
+        for tr in sorted(rolled, key=lambda x: int(x["end_ts_ms"])):
             matched_credit = "Unassigned"
             matched_cat = ""
             matched_sig_id = None
+            matched_sig_obj: dict[str, Any] | None = None
             trade_start_ms = int(tr["start_ts_ms"])
             for s in recent_signals:
                 if s.get("status") not in ("surfaced", "taken"):
@@ -1168,20 +1354,67 @@ class PerpDeskService:
                         matched_credit = " + ".join(s["sources"])
                     matched_cat = s.get("category") or ""
                     matched_sig_id = s["id"]
+                    matched_sig_obj = s
                     break
 
             tr["credit"] = matched_credit
             tr["category"] = matched_cat
             tr["signal_id"] = matched_sig_id
+            assessment = self._assess_trade_execution(tr, matched_sig_obj, prior_trades, rules)
+            tr["execution_tag"] = assessment["suggested_execution_tag"]
             row, created = self.db.upsert_trade(tr)
             if created:
                 newly_added.append(row)
+            if str(row["trade_key"]) not in seen_keys:
+                prior_trades.append(row)
+                seen_keys.add(str(row["trade_key"]))
+
+        extras = self._journal_push_extras()
+        all_recent_trades = self.db.list_trades(limit=30)
+        needs_review_trades = [
+            t
+            for t in all_recent_trades
+            if not str(t.get("execution_tag") or "").strip() or not str(t.get("why_takeaway") or "").strip()
+        ][:15]
+
+        review_map: dict[str, dict[str, Any]] = {}
+        trades_for_review: dict[int, dict[str, Any]] = {}
+        for lst in (
+            newly_added,
+            extras["last_journal_push"]["trades"],
+            extras["unpushed_trades"],
+            needs_review_trades,
+        ):
+            for t in lst:
+                tid = t.get("id")
+                if tid is not None:
+                    trades_for_review[int(tid)] = t
+
+        sig_cache: dict[int, dict[str, Any] | None] = {}
+        all_trades_for_ctx = self.db.list_trades(limit=None)
+        for tid, t in trades_for_review.items():
+            sig_obj = None
+            sid = t.get("signal_id")
+            if sid is not None:
+                sid_i = int(sid)
+                if sid_i not in sig_cache:
+                    sig_cache[sid_i] = self.db.get_signal(sid_i)
+                sig_obj = sig_cache[sid_i]
+            others = [x for x in all_trades_for_ctx if int(x["id"]) != tid]
+            review_map[str(tid)] = self._assess_trade_execution(t, sig_obj, others, rules)
 
         return {
             "synced_count": len(rolled),
             "newly_added_count": len(newly_added),
             "newly_added": newly_added,
-            **self._journal_push_extras(),
+            **extras,
+            "needs_review_trades": needs_review_trades,
+            "execution_reviews": review_map,
+            "auto_tagging_guidance": (
+                "Proactively review execution_reviews and recent chat context, then call tag_trade for every "
+                "newly closed trade and item in needs_review_trades (do not wait for Zachary). Confirm or refine "
+                "execution_tag, source credit/category, and a concise 1-line why_takeaway, and summarize what you tagged."
+            ),
         }
 
     def tag_trade(self, trade_id: int, patch: dict[str, Any]) -> dict[str, Any]:
@@ -1245,23 +1478,62 @@ class PerpDeskService:
         for t in trades:
             raw_credit = str(t.get("credit") or "Unassigned").strip() or "Unassigned"
             parts = [p.strip() for p in raw_credit.split("+") if p.strip()]
+            is_conf = len(parts) > 1
             for p in parts:
                 canonical = handle_lookup.get(p.lower(), p)
                 st = credit_stats.setdefault(
-                    canonical, {"credit": canonical, "trades": 0, "wins": 0, "pnl_ex": 0.0, "pnl_incl": 0.0}
+                    canonical,
+                    {
+                        "credit": canonical,
+                        "trades": 0,
+                        "wins": 0,
+                        "pnl_ex": 0.0,
+                        "pnl_incl": 0.0,
+                        "solo_trades": 0,
+                        "solo_wins": 0,
+                        "solo_pnl": 0.0,
+                        "confluence_trades": 0,
+                        "confluence_wins": 0,
+                        "confluence_pnl": 0.0,
+                    },
                 )
+                is_win = float(t["net_ex_funding"]) > 0
                 st["trades"] += 1
-                if float(t["net_ex_funding"]) > 0:
+                if is_win:
                     st["wins"] += 1
                 st["pnl_ex"] = round(st["pnl_ex"] + float(t["net_ex_funding"]), 2)
                 st["pnl_incl"] = round(st["pnl_incl"] + float(t["net_incl_funding"]), 2)
+                if is_conf:
+                    st["confluence_trades"] += 1
+                    if is_win:
+                        st["confluence_wins"] += 1
+                    st["confluence_pnl"] = round(st["confluence_pnl"] + float(t["net_incl_funding"]), 2)
+                else:
+                    st["solo_trades"] += 1
+                    if is_win:
+                        st["solo_wins"] += 1
+                    st["solo_pnl"] = round(st["solo_pnl"] + float(t["net_incl_funding"]), 2)
 
         account_scoreboard: list[dict[str, Any]] = []
         seen_handles: set[str] = set()
         for a in accounts:
             h = a["handle"]
             seen_handles.add(h)
-            st = credit_stats.get(h, {"trades": 0, "wins": 0, "pnl_ex": 0.0, "pnl_incl": 0.0})
+            st = credit_stats.get(
+                h,
+                {
+                    "trades": 0,
+                    "wins": 0,
+                    "pnl_ex": 0.0,
+                    "pnl_incl": 0.0,
+                    "solo_trades": 0,
+                    "solo_wins": 0,
+                    "solo_pnl": 0.0,
+                    "confluence_trades": 0,
+                    "confluence_wins": 0,
+                    "confluence_pnl": 0.0,
+                },
+            )
             account_scoreboard.append(
                 {
                     "id": a["id"],
@@ -1269,12 +1541,23 @@ class PerpDeskService:
                     "handle": h,
                     "display_name": a["display_name"],
                     "category": a["category"],
+                    "signal_role": a.get("signal_role") or "full",
                     "active": bool(a["active"]),
                     "trades_credited": st["trades"],
                     "wins": st["wins"],
                     "win_rate": round((st["wins"] / st["trades"]) * 100.0, 1) if st["trades"] else 0.0,
                     "credited_pnl": st["pnl_incl"],
                     "credited_pnl_ex_funding": st["pnl_ex"],
+                    "solo_trades": st["solo_trades"],
+                    "solo_win_rate": round((st["solo_wins"] / st["solo_trades"]) * 100.0, 1) if st["solo_trades"] else 0.0,
+                    "solo_pnl": st["solo_pnl"],
+                    "confluence_trades": st["confluence_trades"],
+                    "confluence_win_rate": (
+                        round((st["confluence_wins"] / st["confluence_trades"]) * 100.0, 1)
+                        if st["confluence_trades"]
+                        else 0.0
+                    ),
+                    "confluence_pnl": st["confluence_pnl"],
                     "notes": a["notes"],
                 }
             )

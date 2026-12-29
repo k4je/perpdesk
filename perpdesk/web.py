@@ -290,6 +290,12 @@ _APP_HTML = r"""<!DOCTYPE html>
             <option value="Macro Analysis">Macro Analysis</option>
           </select>
         </div>
+        <div class="field"><label>Role</label>
+          <select id="new-x-role">
+            <option value="full" selected>Full Signal</option>
+            <option value="confirmation">Confirmation</option>
+          </select>
+        </div>
         <div class="field"><label>Feed</label>
           <select id="new-x-feed">
             <option value="public">Public X</option>
@@ -426,6 +432,9 @@ _APP_HTML = r"""<!DOCTYPE html>
           <option value="Technical Setups">Technical Setups</option>
           <option value="Macro Analysis">Macro Analysis</option>
         </select>
+      </div>
+      <div class="field"><label>Role</label>
+        <select id="am-role"><option value="full">Full Signal</option><option value="confirmation">Confirmation</option></select>
       </div>
       <div class="field"><label>Feed Type</label>
         <select id="am-feed"><option value="public">Public X</option><option value="protected">Protected</option></select>
@@ -627,8 +636,11 @@ function renderJournal() {
   const accs = [...sb.accounts];
   if (ACCOUNT_SORT === 'pnl') accs.sort((a,b) => b.credited_pnl - a.credited_pnl || a.rank - b.rank);
   else accs.sort((a,b) => a.rank - b.rank);
-  let aHtml = `<table><thead><tr><th>#</th><th>Handle</th><th>Name</th><th>Category</th><th class="num">Trades</th><th class="num">Win%</th><th class="num">Credited P&amp;L</th><th>Notes</th></tr></thead><tbody>`;
+  let aHtml = `<table><thead><tr><th>#</th><th>Handle</th><th>Name</th><th>Category</th><th class="num">Trades</th><th class="num">Win%</th><th class="num">Credited P&amp;L</th><th>Solo / Conf</th><th>Notes</th></tr></thead><tbody>`;
   for (const a of accs) {
+    const soloConf = a.trades_credited
+      ? `${a.solo_trades} (${fmtUsd(a.solo_pnl, true)}) / ${a.confluence_trades} (${fmtUsd(a.confluence_pnl, true)})`
+      : '<span class="muted">--</span>';
     aHtml += `<tr style="${a.active?'':'opacity:0.45'}">
       <td class="num">${a.rank}</td>
       <td class="mono">${esc(a.handle)}</td>
@@ -637,6 +649,7 @@ function renderJournal() {
       <td class="num">${a.trades_credited}</td>
       <td class="num">${a.trades_credited ? a.win_rate + '%' : '--'}</td>
       <td class="num ${pnlCls(a.credited_pnl)}"><strong>${fmtUsd(a.credited_pnl, true)}</strong></td>
+      <td style="font-size:11px;white-space:nowrap">${soloConf}</td>
       <td class="muted" style="font-size:12px">${esc(a.notes)}</td>
     </tr>`;
   }
@@ -649,6 +662,7 @@ function renderJournal() {
       <td class="num">${ex.trades_credited}</td>
       <td class="num">${ex.win_rate}%</td>
       <td class="num ${pnlCls(ex.credited_pnl)}"><strong>${fmtUsd(ex.credited_pnl, true)}</strong></td>
+      <td class="muted">--</td>
       <td class="muted">Self / Unassigned</td>
     </tr>`;
   }
@@ -800,11 +814,15 @@ function renderSignals() {
         const liq = s.liquidity && s.liquidity.gate_status
           ? `<div style="margin-top:4px"><span class="pill ${s.liquidity.gate_status==='pass'?'green':s.liquidity.gate_status==='fail'?'red':'amber'}">Liq: ${esc(s.liquidity.gate_status)}</span></div>`
           : '';
+        const styleBadge = s.entry_style === 'zone_limit'
+          ? ' <span class="pill blue">Zone Limit</span>'
+          : (s.entry_style === 'scaled_tranches' ? ' <span class="pill amber">Scaled</span>' : '');
+        const confBadge = s.confluence ? ' <span class="pill green">Confluence</span>' : '';
         return `<tr>
         <td style="font-size:11px;white-space:nowrap" title="${esc(ts)}"><div>${esc(day)}</div><div class="muted">${esc(hm)} UTC</div></td>
         <td style="white-space:nowrap">
           <div style="display:flex;align-items:center;gap:5px"><strong>${esc(s.coin)}</strong><span class="pill ${s.side==='long'?'green':'red'}">${esc(s.side)}</span></div>
-          <div style="margin-top:4px">${catBadge(s.category)}</div>
+          <div style="margin-top:4px">${catBadge(s.category)}${styleBadge}${confBadge}</div>
         </td>
         <td>${renderSignalSources(s, knownHandles)}</td>
         <td>${renderSignalTweetLinks(s)}</td>
@@ -838,8 +856,9 @@ function renderSignals() {
 
 function renderAccountsAndWallets() {
   const accs = STATE.x_accounts;
-  let html = `<table><thead><tr><th>Rank</th><th>Move</th><th>Handle</th><th>Name</th><th>Category</th><th>Feed</th><th>Active</th><th>Notes</th><th></th></tr></thead><tbody>`;
+  let html = `<table><thead><tr><th>Rank</th><th>Move</th><th>Handle</th><th>Name</th><th>Category</th><th>Role</th><th>Feed</th><th>Active</th><th>Notes</th><th></th></tr></thead><tbody>`;
   accs.forEach((a, i) => {
+    const role = a.signal_role || 'full';
     html += `<tr style="${a.active?'':'opacity:0.45'}">
       <td class="num"><strong>${a.rank}</strong></td>
       <td style="white-space:nowrap">
@@ -851,6 +870,12 @@ function renderAccountsAndWallets() {
       <td>
         <select style="padding:4px 6px;font-size:12px" onchange="quickUpdateAccount(${a.id}, {category:this.value})">
           ${STATE.categories.map(c => `<option value="${esc(c)}" ${a.category===c?'selected':''}>${esc(c)}</option>`).join('')}
+        </select>
+      </td>
+      <td>
+        <select style="padding:4px 6px;font-size:12px" onchange="quickUpdateAccount(${a.id}, {signal_role:this.value})">
+          <option value="full" ${role==='full'?'selected':''}>Full Signal</option>
+          <option value="confirmation" ${role==='confirmation'?'selected':''}>Confirmation</option>
         </select>
       </td>
       <td><span class="pill ${a.feed_type==='protected'?'amber':''}">${esc(a.feed_type)}</span></td>
@@ -1293,6 +1318,7 @@ function openAccountModal(id) {
   document.getElementById('am-handle').value = a.handle;
   document.getElementById('am-name').value = a.display_name;
   document.getElementById('am-cat').value = a.category;
+  document.getElementById('am-role').value = a.signal_role || 'full';
   document.getElementById('am-feed').value = a.feed_type;
   document.getElementById('am-spec').value = a.specialties || '';
   document.getElementById('am-fnotes').value = a.feed_notes || '';
@@ -1307,6 +1333,7 @@ async function saveAccountEdit() {
     handle: document.getElementById('am-handle').value.trim(),
     display_name: document.getElementById('am-name').value.trim(),
     category: document.getElementById('am-cat').value,
+    signal_role: document.getElementById('am-role').value,
     feed_type: document.getElementById('am-feed').value,
     specialties: document.getElementById('am-spec').value.trim(),
     feed_notes: document.getElementById('am-fnotes').value.trim(),
@@ -1326,6 +1353,7 @@ async function addXAccount() {
     handle: document.getElementById('new-x-handle').value.trim(),
     display_name: document.getElementById('new-x-name').value.trim(),
     category: document.getElementById('new-x-cat').value,
+    signal_role: document.getElementById('new-x-role').value,
     feed_type: document.getElementById('new-x-feed').value,
     notes: document.getElementById('new-x-notes').value.trim(),
   };
