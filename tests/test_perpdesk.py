@@ -517,8 +517,10 @@ class PerpDeskTests(unittest.TestCase):
         sb = self.service.get_scoreboard()
         mom = next(a for a in sb["accounts"] if a["handle"] == "example_momentum")
         ch = next(a for a in sb["accounts"] if a["handle"] == "example_chartist")
-        self.assertAlmostEqual(mom["credited_pnl"], 39.00, places=2)
-        self.assertAlmostEqual(ch["credited_pnl"], 39.00, places=2)
+        self.assertAlmostEqual(mom["credited_pnl"], 19.50, places=2)
+        self.assertAlmostEqual(mom["credited_pnl_ex_funding"], 19.70, places=2)
+        self.assertAlmostEqual(ch["credited_pnl"], 19.50, places=2)
+        self.assertAlmostEqual(ch["credited_pnl_ex_funding"], 19.70, places=2)
         self.assertEqual(mom["trades_credited"], 1)
 
     def test_http_security_and_mcp_tools(self) -> None:
@@ -1487,11 +1489,43 @@ class PerpDeskTests(unittest.TestCase):
         self.assertEqual(prot["solo_pnl"], 102.0)
         self.assertEqual(prot["confluence_trades"], 1)
         self.assertEqual(prot["confluence_win_rate"], 0.0)
-        self.assertEqual(prot["confluence_pnl"], -11.0)
+        self.assertEqual(prot["confluence_pnl"], -5.5)
+        self.assertEqual(prot["credited_pnl"], 96.5)
         mom = by_handle["example_momentum"]
         self.assertEqual(mom["solo_trades"], 0)
         self.assertEqual(mom["confluence_trades"], 1)
-        self.assertEqual(mom["confluence_pnl"], -11.0)
+        self.assertEqual(mom["confluence_pnl"], -5.5)
+        self.assertEqual(mom["credited_pnl"], -5.5)
+
+        # 3-way split trade (+35.44 / 3 = 11.81 each) and duplicate alias dedupe (handle + display name)
+        self.db.upsert_trade(
+            {
+                "trade_key": "t_three_way",
+                "coin": "VVV",
+                "direction": "Long",
+                "start_ts_ms": base_ms + 14400_000,
+                "end_ts_ms": base_ms + 18000_000,
+                "start_et": "2026-12-28 12:00",
+                "end_et": "2026-12-28 13:00",
+                "entry_avg": 30.0,
+                "exit_avg": 32.0,
+                "max_size": 15.0,
+                "hold_hours": 1.0,
+                "net_ex_funding": 36.09,
+                "funding": -0.65,
+                "net_incl_funding": 35.44,
+                "credit": "example_protected + ProtTrader + example_momentum + example_chartist",
+            }
+        )
+        sb2 = self.service.get_scoreboard()
+        by_handle2 = {a["handle"]: a for a in sb2["accounts"]}
+        self.assertEqual(by_handle2["example_protected"]["confluence_trades"], 2)
+        self.assertEqual(by_handle2["example_protected"]["confluence_pnl"], round(-5.5 + 35.44 / 3.0, 2))
+        self.assertEqual(by_handle2["example_momentum"]["confluence_trades"], 2)
+        self.assertEqual(by_handle2["example_momentum"]["confluence_pnl"], round(-5.5 + 35.44 / 3.0, 2))
+        self.assertEqual(by_handle2["example_chartist"]["confluence_trades"], 1)
+        self.assertEqual(by_handle2["example_chartist"]["confluence_pnl"], 11.81)
+        self.assertEqual(by_handle2["example_chartist"]["credited_pnl"], 11.81)
 
     def test_sync_journal_auto_execution_tagging_and_mcp_schemas(self) -> None:
         now_dt = datetime.now(timezone.utc)
@@ -1628,6 +1662,49 @@ class PerpDeskTests(unittest.TestCase):
         self.assertIn("confluence", tools["log_signal"]["inputSchema"]["properties"])
         self.assertIn("signal_role", tools["get_scan_config"]["description"])
         self.assertIn("execution_reviews", tools["sync_journal"]["description"])
+
+    def test_resting_entries_enrichment_and_ui_tables(self) -> None:
+        class RestingHL(FakeHyperliquidClient):
+            def get_open_orders(self, address: str, dex: str = "") -> list[dict[str, Any]]:
+                if dex:
+                    return []
+                return [
+                    {
+                        "coin": "BTC",
+                        "side": "B",
+                        "reduceOnly": False,
+                        "isTrigger": False,
+                        "orderType": "Limit",
+                        "limitPx": "48500.0",
+                        "sz": "0.02",
+                    }
+                ]
+
+        svc = PerpDeskService(self.db, RestingHL(), self.settings)
+        lb = svc.get_live_book()
+        self.assertEqual(len(lb["resting_entries"]), 1)
+        r = lb["resting_entries"][0]
+        self.assertEqual(r["coin"], "BTC")
+        self.assertEqual(r["dex"], "")
+        self.assertEqual(r["side"], "Long")
+        self.assertEqual(r["limit_px"], 48500.0)
+        self.assertEqual(r["size"], 0.02)
+        self.assertEqual(r["order_type"], "Limit")
+        self.assertEqual(r["mark_px"], 50000.0)
+        self.assertEqual(r["notional_usd"], 970.0)
+        self.assertEqual(r["dist_pct"], -3.0)
+
+        self.assertEqual(len(lb["open_positions"]), 1)
+        op = lb["open_positions"][0]
+        self.assertEqual(op["hl_leverage_setting"], 5.0)
+        self.assertEqual(op["hl_leverage_type"], "cross")
+        self.assertEqual(op["effective_leverage"], 0.68)
+
+        html = render_app_html()
+        self.assertIn("Resting Perp Orders", html)
+        self.assertIn("trades-table", html)
+        self.assertIn("https://app.hyperliquid.xyz/trade/", html)
+        self.assertIn("hlCoinLink", html)
 
 
 if __name__ == "__main__":

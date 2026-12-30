@@ -243,14 +243,28 @@ class PerpDeskService:
                     elif "take profit" in otype or "tp" in otype:
                         tps_by_coin.setdefault(ocoin.upper(), []).append(o)
                 elif not is_ro:
+                    limit_px = float(o.get("limitPx") or 0.0)
+                    size = float(o.get("sz") or 0.0)
+                    ctx = ctx_by_coin.get(ocoin.upper()) or {}
+                    raw_mark = float(ctx.get("markPx") or 0.0)
+                    mark_px = round_px(raw_mark) if raw_mark > 0 else None
+                    notional_usd = round(size * limit_px, 2) if (size > 0 and limit_px > 0) else 0.0
+                    dist_pct = (
+                        round(((limit_px - raw_mark) / raw_mark) * 100.0, 2)
+                        if (raw_mark > 0 and limit_px > 0)
+                        else None
+                    )
                     resting_entries.append(
                         {
                             "coin": ocoin,
                             "dex": dex,
                             "side": "Long" if str(o.get("side") or "").upper() == "B" else "Short",
-                            "limit_px": float(o.get("limitPx") or 0.0),
-                            "size": float(o.get("sz") or 0.0),
+                            "limit_px": round_px(limit_px),
+                            "size": size,
                             "order_type": o.get("orderType") or "Limit",
+                            "mark_px": mark_px,
+                            "notional_usd": notional_usd,
+                            "dist_pct": dist_pct,
                         }
                     )
 
@@ -305,6 +319,10 @@ class PerpDeskService:
                         "risk_to_stop_usd": risk_usd,
                         "daily_funding_usd": daily_funding_usd,
                         "hl_leverage_setting": lev_val,
+                        "hl_leverage_type": str(lev_obj.get("type") or "").lower(),
+                        "effective_leverage": (
+                            round(pos_val / whole_account_usd, 2) if whole_account_usd > 0 else 0.0
+                        ),
                         "liquidation_px": round_px(liq_px) if liq_px else None,
                     }
                 )
@@ -1478,9 +1496,13 @@ class PerpDeskService:
         for t in trades:
             raw_credit = str(t.get("credit") or "Unassigned").strip() or "Unassigned"
             parts = [p.strip() for p in raw_credit.split("+") if p.strip()]
-            is_conf = len(parts) > 1
-            for p in parts:
-                canonical = handle_lookup.get(p.lower(), p)
+            credits = list(dict.fromkeys(handle_lookup.get(p.lower(), p) for p in parts)) or ["Unassigned"]
+            share_count = len(credits)
+            is_conf = share_count > 1
+            share_ex = float(t["net_ex_funding"]) / share_count
+            share_incl = float(t["net_incl_funding"]) / share_count
+            is_win = float(t["net_ex_funding"]) > 0
+            for canonical in credits:
                 st = credit_stats.setdefault(
                     canonical,
                     {
@@ -1497,22 +1519,21 @@ class PerpDeskService:
                         "confluence_pnl": 0.0,
                     },
                 )
-                is_win = float(t["net_ex_funding"]) > 0
                 st["trades"] += 1
                 if is_win:
                     st["wins"] += 1
-                st["pnl_ex"] = round(st["pnl_ex"] + float(t["net_ex_funding"]), 2)
-                st["pnl_incl"] = round(st["pnl_incl"] + float(t["net_incl_funding"]), 2)
+                st["pnl_ex"] += share_ex
+                st["pnl_incl"] += share_incl
                 if is_conf:
                     st["confluence_trades"] += 1
                     if is_win:
                         st["confluence_wins"] += 1
-                    st["confluence_pnl"] = round(st["confluence_pnl"] + float(t["net_incl_funding"]), 2)
+                    st["confluence_pnl"] += share_incl
                 else:
                     st["solo_trades"] += 1
                     if is_win:
                         st["solo_wins"] += 1
-                    st["solo_pnl"] = round(st["solo_pnl"] + float(t["net_incl_funding"]), 2)
+                    st["solo_pnl"] += share_incl
 
         account_scoreboard: list[dict[str, Any]] = []
         seen_handles: set[str] = set()
@@ -1546,18 +1567,18 @@ class PerpDeskService:
                     "trades_credited": st["trades"],
                     "wins": st["wins"],
                     "win_rate": round((st["wins"] / st["trades"]) * 100.0, 1) if st["trades"] else 0.0,
-                    "credited_pnl": st["pnl_incl"],
-                    "credited_pnl_ex_funding": st["pnl_ex"],
+                    "credited_pnl": round(st["pnl_incl"], 2),
+                    "credited_pnl_ex_funding": round(st["pnl_ex"], 2),
                     "solo_trades": st["solo_trades"],
                     "solo_win_rate": round((st["solo_wins"] / st["solo_trades"]) * 100.0, 1) if st["solo_trades"] else 0.0,
-                    "solo_pnl": st["solo_pnl"],
+                    "solo_pnl": round(st["solo_pnl"], 2),
                     "confluence_trades": st["confluence_trades"],
                     "confluence_win_rate": (
                         round((st["confluence_wins"] / st["confluence_trades"]) * 100.0, 1)
                         if st["confluence_trades"]
                         else 0.0
                     ),
-                    "confluence_pnl": st["confluence_pnl"],
+                    "confluence_pnl": round(st["confluence_pnl"], 2),
                     "notes": a["notes"],
                 }
             )
@@ -1567,7 +1588,7 @@ class PerpDeskService:
                 "trades_credited": v["trades"],
                 "wins": v["wins"],
                 "win_rate": round((v["wins"] / v["trades"]) * 100.0, 1) if v["trades"] else 0.0,
-                "credited_pnl": v["pnl_incl"],
+                "credited_pnl": round(v["pnl_incl"], 2),
             }
             for k, v in credit_stats.items()
             if k not in seen_handles

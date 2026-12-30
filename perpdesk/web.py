@@ -169,6 +169,17 @@ _APP_HTML = r"""<!DOCTYPE html>
   .sig-sub { font-size: 11px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
   .hip4-box { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--border); }
   .hip4-hdr { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12.5px; font-weight: 700; color: var(--muted); }
+  .trades-table { width: 100%; border-collapse: collapse; }
+  .trades-table th, .trades-table td { padding: 9px 8px; vertical-align: top; }
+  .tr-meta { white-space: nowrap; }
+  .tr-window { font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; line-height: 1.4; }
+  .tr-levels { font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; line-height: 1.4; }
+  .tr-credit { max-width: 175px; line-height: 1.35; overflow-wrap: anywhere; }
+  .tr-notes { font-size: 12.5px; line-height: 1.45; min-width: 240px; overflow-wrap: break-word; }
+  .coin-link { color: var(--text); display: inline-flex; align-items: center; gap: 3px; }
+  .coin-link:hover { color: var(--accent); }
+  .coin-ext { font-size: 10px; color: var(--muted); }
+  .coin-link:hover .coin-ext { color: var(--accent); }
 </style>
 </head>
 <body>
@@ -477,6 +488,25 @@ function pnlCls(v) {
   const n = Number(v || 0);
   return n > 0 ? 'pos' : n < 0 ? 'neg' : 'muted';
 }
+function shortEt(s) {
+  const str = String(s || '');
+  return /^\d{4}-\d{2}-\d{2}\s/.test(str) ? str.slice(5) : str;
+}
+function hlTradeUrl(coin) {
+  const clean = String(coin || '').trim();
+  if (!clean) return '';
+  return 'https://app.hyperliquid.xyz/trade/' + clean.split(':').map(encodeURIComponent).join(':');
+}
+function hlCoinLink(coin) {
+  const url = hlTradeUrl(coin);
+  if (!url) return `<strong>${esc(coin)}</strong>`;
+  return `<a class="coin-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="Open ${esc(coin)} on Hyperliquid"><strong>${esc(coin)}</strong><span class="coin-ext">↗</span></a>`;
+}
+function fmtLev(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return '--';
+  return (Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2)))) + 'x';
+}
 function catBadge(c) {
   if (c === 'Market') return '<span class="pill blue">Market</span>';
   if (c === 'Technical Setups') return '<span class="pill purple">Technical Setups</span>';
@@ -574,7 +604,17 @@ function renderJournal() {
 
   // Open positions (+ optional auto-hiding read-only HIP-4 Outcomes strip)
   const ob = document.getElementById('open-positions-box');
+  const openMeta = document.getElementById('open-meta');
   const hip4List = (lb && lb.hip4_outcomes) || [];
+  if (openMeta) {
+    if (!lb) {
+      openMeta.textContent = '';
+    } else {
+      const parts = [`${lb.open_positions.length} open`, `${lb.resting_entries.length} resting`];
+      if (hip4List.length) parts.push(`${hip4List.length} HIP-4`);
+      openMeta.textContent = parts.join(' · ');
+    }
+  }
   if (!lb) {
     ob.innerHTML = `<div class="muted">Live book unavailable: ${esc(STATE.live_error || 'offline')}</div>`;
   } else if (!lb.open_positions.length && !lb.resting_entries.length && !hip4List.length) {
@@ -582,11 +622,19 @@ function renderJournal() {
   } else {
     let html = '';
     if (lb.open_positions.length) {
-      html += `<table><thead><tr><th>Coin</th><th>Side</th><th class="num">Size</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">uPnL</th><th class="num">Stop</th><th class="num">TP</th><th class="num">Risk $</th><th class="num">Fund/d</th></tr></thead><tbody>`;
+      html += `<table><thead><tr><th>Coin</th><th>Side</th><th class="num">Lev</th><th class="num">Size</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">uPnL</th><th class="num">Stop</th><th class="num">TP</th><th class="num">Risk $</th><th class="num">Fund/d</th></tr></thead><tbody>`;
       for (const p of lb.open_positions) {
+        const levStr = fmtLev(p.hl_leverage_setting);
+        const levParts = [];
+        if (levStr !== '--') levParts.push(levStr + (p.hl_leverage_type ? ' ' + p.hl_leverage_type : ''));
+        if (p.effective_leverage !== null && p.effective_leverage !== undefined && Number(p.effective_leverage) > 0) {
+          levParts.push(fmtLev(p.effective_leverage) + ' eff');
+        }
+        const levTitle = levParts.join(' · ');
         html += `<tr>
-          <td><strong>${esc(p.coin)}</strong></td>
+          <td>${hlCoinLink(p.coin)}</td>
           <td><span class="pill ${p.side==='Long'?'green':'red'}">${esc(p.side)}</span></td>
+          <td class="num">${levStr !== '--' ? `<span class="pill"${levTitle ? ` title="${esc(levTitle)}"` : ''}>${esc(levStr)}</span>` : '<span class="muted">--</span>'}</td>
           <td class="num">${esc(p.size)}</td>
           <td class="num">${esc(p.entry_px)}</td>
           <td class="num">${esc(p.mark_px)}</td>
@@ -602,8 +650,40 @@ function renderJournal() {
       html += '<div class="muted">No open perp positions on Hyperliquid.</div>';
     }
     if (lb.resting_entries.length) {
-      html += `<div style="margin-top:8px;font-size:12px" class="muted"><strong>Resting Perp Entries:</strong> ` +
-        lb.resting_entries.map(r => `${esc(r.coin)} ${esc(r.side)} ${r.size} @ ${r.limit_px}`).join(' · ') + '</div>';
+      const restCount = lb.resting_entries.length;
+      const ordLbl = `${restCount} ${restCount === 1 ? 'order' : 'orders'}`;
+      const totalRestNotional = lb.resting_entries.reduce((sum, r) => {
+        const ntl = r.notional_usd !== null && r.notional_usd !== undefined
+          ? Number(r.notional_usd)
+          : (Number(r.size || 0) * Number(r.limit_px || 0));
+        return sum + (Number.isFinite(ntl) ? ntl : 0);
+      }, 0);
+      html += `<div class="hip4-box">
+        <div class="hip4-hdr">
+          <span>Resting Perp Orders</span>
+          <span class="pill blue">${esc(ordLbl)}</span>
+          <span class="pill">${fmtUsd(totalRestNotional)} notional</span>
+        </div>
+        <table><thead><tr><th>Coin</th><th>Side</th><th>Type</th><th class="num">Size</th><th class="num">Limit</th><th class="num">Mark</th><th class="num">Dist</th><th class="num">Notional</th></tr></thead><tbody>`;
+      for (const r of lb.resting_entries) {
+        const ntl = r.notional_usd !== null && r.notional_usd !== undefined
+          ? Number(r.notional_usd)
+          : (Number(r.size || 0) * Number(r.limit_px || 0));
+        const hasDist = r.dist_pct !== null && r.dist_pct !== undefined && !Number.isNaN(Number(r.dist_pct));
+        const distVal = hasDist ? Number(r.dist_pct) : 0;
+        const distStr = hasDist ? `${distVal > 0 ? '+' : ''}${distVal.toFixed(2)}%` : '--';
+        html += `<tr>
+          <td>${hlCoinLink(r.coin)}</td>
+          <td><span class="pill ${r.side==='Long'?'green':'red'}">${esc(r.side)}</span></td>
+          <td><span class="pill">${esc(r.order_type || 'Limit')}</span></td>
+          <td class="num">${esc(r.size)}</td>
+          <td class="num"><strong>${esc(r.limit_px)}</strong></td>
+          <td class="num">${r.mark_px !== null && r.mark_px !== undefined ? esc(r.mark_px) : '--'}</td>
+          <td class="num muted">${distStr}</td>
+          <td class="num">${fmtUsd(ntl)}</td>
+        </tr>`;
+      }
+      html += '</tbody></table></div>';
     }
     if (hip4List.length) {
       html += `<div class="hip4-box">
@@ -636,7 +716,7 @@ function renderJournal() {
   const accs = [...sb.accounts];
   if (ACCOUNT_SORT === 'pnl') accs.sort((a,b) => b.credited_pnl - a.credited_pnl || a.rank - b.rank);
   else accs.sort((a,b) => a.rank - b.rank);
-  let aHtml = `<table><thead><tr><th>#</th><th>Handle</th><th>Name</th><th>Category</th><th class="num">Trades</th><th class="num">Win%</th><th class="num">Credited P&amp;L</th><th>Solo / Conf</th><th>Notes</th></tr></thead><tbody>`;
+  let aHtml = `<table><thead><tr><th>#</th><th>Handle</th><th>Name</th><th>Category</th><th class="num">Trades</th><th class="num">Win%</th><th class="num" title="Multi-credited trades are split equally across all credited accounts">Credited P&amp;L</th><th>Solo / Conf</th><th>Notes</th></tr></thead><tbody>`;
   for (const a of accs) {
     const soloConf = a.trades_credited
       ? `${a.solo_trades} (${fmtUsd(a.solo_pnl, true)}) / ${a.confluence_trades} (${fmtUsd(a.confluence_pnl, true)})`
@@ -702,25 +782,32 @@ function renderJournal() {
   if (!sb.trades.length) {
     trBox.innerHTML = '<div class="muted">Fresh start under Perp Desk v1 — closed trades on your configured Hyperliquid wallet from now onward will auto-sync here.</div>';
   } else {
-    trBox.innerHTML = `<table><thead><tr>
-      <th>#</th><th>Coin</th><th>Dir</th><th>Start → End (ET)</th><th class="num">Entry / Exit</th>
-      <th class="num">Max Sz</th><th class="num">Hold</th><th class="num">Net ex-F</th><th class="num">Fund</th>
-      <th class="num">Net incl-F</th><th>Credit</th><th>Tag</th><th>Why / Takeaway</th><th></th>
+    trBox.innerHTML = `<table class="trades-table"><thead><tr>
+      <th>Trade</th><th>Window (ET)</th><th class="num">Entry / Exit</th>
+      <th class="num">Net P&amp;L</th><th>Credit &amp; Tag</th><th>Why / Takeaway</th><th></th>
     </tr></thead><tbody>` + sb.trades.map((t, idx) => `<tr>
-      <td class="num">${sb.trades.length - idx}</td>
-      <td><strong>${esc(t.coin)}</strong>${t.averaged_into_loss ? ' <span class="pill amber" title="Multiple entries averaged into a losing trade">AvgDn</span>' : ''}</td>
-      <td><span class="pill ${t.direction==='Long'?'green':'red'}">${esc(t.direction)}</span></td>
-      <td style="font-size:12px;white-space:nowrap">${esc(t.start_et)} → ${esc(t.end_et)}</td>
-      <td class="num">${esc(t.entry_avg)} / ${esc(t.exit_avg)}</td>
-      <td class="num">${esc(t.max_size)}</td>
-      <td class="num">${esc(t.hold_hours)}h</td>
-      <td class="num ${pnlCls(t.net_ex_funding)}">${fmtUsd(t.net_ex_funding, true)}</td>
-      <td class="num ${pnlCls(t.funding)}">${fmtUsd(t.funding, true)}</td>
-      <td class="num ${pnlCls(t.net_incl_funding)}"><strong>${fmtUsd(t.net_incl_funding, true)}</strong></td>
-      <td><strong>${esc(t.credit)}</strong></td>
-      <td>${t.execution_tag ? `<span class="pill">${esc(t.execution_tag)}</span>` : '<span class="muted">--</span>'}</td>
-      <td style="font-size:12px;max-width:260px">${esc(t.why_takeaway)}</td>
-      <td><button class="sm" onclick="openTradeModal(${Number(t.id)})">Edit</button></td>
+      <td class="tr-meta">
+        <div><span class="muted" style="font-size:11px">#${sb.trades.length - idx}</span> <strong>${esc(t.coin)}</strong></div>
+        <div style="margin-top:4px"><span class="pill ${t.direction==='Long'?'green':'red'}">${esc(t.direction)}</span>${t.averaged_into_loss ? ' <span class="pill amber" title="Multiple entries averaged into a losing trade">AvgDn</span>' : ''}</div>
+      </td>
+      <td class="tr-window" title="${esc(t.start_et)} → ${esc(t.end_et)} ET">
+        <div>${esc(shortEt(t.start_et))} <span class="muted">· ${esc(t.hold_hours)}h</span></div>
+        <div><span class="muted">→</span> ${esc(shortEt(t.end_et))}</div>
+      </td>
+      <td class="num tr-levels">
+        <div>${esc(t.entry_avg)} <span class="muted">→</span> ${esc(t.exit_avg)}</div>
+        <div class="sig-sub">Sz ${esc(t.max_size)}</div>
+      </td>
+      <td class="num tr-levels">
+        <div><strong class="${pnlCls(t.net_incl_funding)}">${fmtUsd(t.net_incl_funding, true)}</strong></div>
+        <div class="sig-sub">Ex-F ${fmtUsd(t.net_ex_funding, true)} · F <span class="${pnlCls(t.funding)}">${fmtUsd(t.funding, true)}</span></div>
+      </td>
+      <td>
+        <div class="tr-credit"><strong>${esc(t.credit)}</strong></div>
+        <div style="margin-top:4px">${t.execution_tag ? `<span class="pill">${esc(t.execution_tag)}</span>` : '<span class="muted">--</span>'}</div>
+      </td>
+      <td><div class="tr-notes">${esc(t.why_takeaway || '--')}</div></td>
+      <td style="text-align:right;white-space:nowrap"><button class="sm" onclick="openTradeModal(${Number(t.id)})">Edit</button></td>
     </tr>`).join('') + '</tbody></table>';
   }
 }
